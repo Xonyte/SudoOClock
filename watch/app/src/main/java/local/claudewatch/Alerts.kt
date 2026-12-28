@@ -17,6 +17,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
+import androidx.compose.ui.graphics.toArgb
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
@@ -97,8 +98,8 @@ object Alerts {
 
     private fun request(c: Context, r: Request): android.app.Notification {
         val b = NotificationCompat.Builder(c, CH_ASK)
-            .setSmallIcon(R.drawable.ic_prompt).setColor(0xFFE08A5F.toInt())
-            .setContentTitle(r.project).setContentText(r.summary)
+            .setSmallIcon(R.drawable.ic_prompt).setColor(Look.theme.value.colors.primary.toArgb())
+            .setContentTitle(Bridge.state.value.label(r.agent, r.project)).setContentText(r.summary)
             .setStyle(NotificationCompat.BigTextStyle().bigText(listOf(r.summary, r.detail).filter { it.isNotBlank() }.joinToString("\n\n")))
             .setContentIntent(open(c, EXTRA_REQUEST, r.id)).setFullScreenIntent(open(c, EXTRA_REQUEST, r.id), true)
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
@@ -119,12 +120,14 @@ object Alerts {
     }
 
     private fun finished(c: Context, e: Event) = NotificationCompat.Builder(c, CH_DONE)
-        .setSmallIcon(R.drawable.ic_prompt).setColor(0xFFE08A5F.toInt())
-        .setContentTitle(c.getString(if (e.type == "error") R.string.event_error else R.string.event_done, e.project))
+        .setSmallIcon(R.drawable.ic_prompt).setColor(Look.theme.value.colors.primary.toArgb())
+        .setContentTitle(c.getString(if (e.type == "error") R.string.event_error else R.string.event_done, Bridge.state.value.label(e.agent, e.project)))
         .setContentText(e.text).setStyle(NotificationCompat.BigTextStyle().bigText(e.text))
         .setContentIntent(open(c, EXTRA_SESSION, e.sessionId)).setFullScreenIntent(open(c, EXTRA_SESSION, e.sessionId), true).setAutoCancel(true)
-        .addAction(NotificationCompat.Action.Builder(R.drawable.ic_mic, c.getString(R.string.reply), action(c, "reply", e.sessionId, mutable = true))
-            .addRemoteInput(RemoteInput.Builder(EXTRA_TEXT).setLabel(c.getString(R.string.reply_hint)).build()).build())
+        .apply {
+            if (e.agent == CLAUDE) addAction(NotificationCompat.Action.Builder(R.drawable.ic_mic, c.getString(R.string.reply), action(c, "reply", e.sessionId, mutable = true))
+                .addRemoteInput(RemoteInput.Builder(EXTRA_TEXT).setLabel(c.getString(R.string.reply_hint)).build()).build())
+        }
         .build()
 
     fun failed(c: Context, text: String) = NotificationCompat.Builder(c, CH_ASK)

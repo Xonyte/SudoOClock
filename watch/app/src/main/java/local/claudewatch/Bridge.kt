@@ -48,22 +48,26 @@ import org.json.JSONObject
 import kotlin.coroutines.resume
 
 const val DEFAULT_PORT = 8787
+internal const val CLAUDE = "Claude Code" // what a bridge that does not name the agent is talking about
 private const val POLL_MS = 25_000L // how long the computer holds an answer when it has no news...
 private const val QUIET_POLL_MS = 240_000L // ...and with the app closed
 const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
 
 data class Session(
-    val id: String, val project: String, val title: String, val last: String, val activity: String,
-    val status: String, val stopping: Boolean, val queued: Int, val reachable: Boolean,
+    val id: String, val agent: String, val project: String, val title: String, val last: String, val activity: String,
+    val status: String, val stopping: Boolean, val queued: Int, val reachable: Boolean, val canStop: Boolean,
 )
 data class Option(val label: String, val description: String)
 data class Question(val question: String, val multi: Boolean, val options: List<Option>)
 data class Request(
-    val id: String, val sessionId: String, val project: String, val tool: String, val summary: String,
+    val id: String, val sessionId: String, val agent: String, val project: String, val tool: String, val summary: String,
     val detail: String, val notify: Boolean, val always: String, val risky: Boolean, val questions: List<Question>,
 )
-data class Event(val seq: Long, val type: String, val sessionId: String, val project: String, val text: String)
+data class Event(val seq: Long, val type: String, val sessionId: String, val agent: String, val project: String, val text: String)
 data class Project(val path: String, val name: String)
+
+/** A coding agent on the computer. [state]: on, off, review (its hooks wait for approval there) or missing. */
+data class Agent(val id: String, val name: String, val state: String)
 
 /** A computer announcing itself on the network. [id] is the start of its certificate's fingerprint. */
 data class Computer(val name: String, val host: String, val port: Int, val id: String = "")
@@ -74,9 +78,16 @@ data class UiState(
     val host: String = "",
     val error: String = "",
     val fresh: Boolean = true, // never paired since launch: false after unpairing, so it does not ask again by itself
+    val agents: List<String> = emptyList(), // names of the connected ones
     val sessions: List<Session> = emptyList(),
     val requests: List<Request> = emptyList(),
-)
+) {
+    /** The project, preceded by the agent when there is more than one to tell apart. */
+    fun label(agent: String, project: String) = if (agents.size > 1) "$agent · $project" else project
+
+    /** The agents to choose from: the connected ones, plus any that still has something open. */
+    val choices get() = (agents + sessions.map { it.agent } + requests.map { it.agent }).distinct()
+}
 
 class BridgeError(val code: Int, message: String) : IOException(message)
 
@@ -107,6 +118,7 @@ object Bridge {
         if (::context.isInitialized) return
         context = c.applicationContext
         prefs = context.getSharedPreferences("bridge", Context.MODE_PRIVATE)
+        Look.init(context)
         _state.value = UiState(paired = prefs.contains("token"), host = prefs.getString("name", "")!!)
     }
 
@@ -214,12 +226,12 @@ object Bridge {
         val seq = json.getLong("seq")
         val seen = prefs.getLong("seq", -1)
         val events = json.getJSONArray("events").objects().map {
-            Event(it.getLong("seq"), it.getString("type"), it.getString("sessionId"), it.getString("project"), it.getString("text"))
+            Event(it.getLong("seq"), it.getString("type"), it.getString("sessionId"), it.optString("agent", CLAUDE), it.getString("project"), it.getString("text"))
         }
         if (seq != seen) prefs.edit { putLong("seq", seq) }
         val requests = json.getJSONArray("requests").objects().map { r ->
             Request(
-                r.getString("id"), r.getString("sessionId"), r.getString("project"), r.getString("tool"),
+                r.getString("id"), r.getString("sessionId"), r.optString("agent", CLAUDE), r.getString("project"), r.getString("tool"),
                 r.getString("summary"), r.getString("detail"), r.getBoolean("notify"), r.getString("always"), r.optBoolean("risky", true),
                 r.getJSONArray("questions").objects().map { q ->
                     Question(q.getString("question"), q.getBoolean("multi"), q.getJSONArray("options").objects().map { o ->
@@ -230,12 +242,13 @@ object Bridge {
         }
         val sessions = json.getJSONArray("sessions").objects().map {
             Session(
-                it.getString("id"), it.getString("project"), it.getString("title"), it.getString("last"),
+                it.getString("id"), it.optString("agent", CLAUDE), it.getString("project"), it.getString("title"), it.getString("last"),
                 it.getString("activity"), it.getString("status"), it.getBoolean("stopping"), it.getInt("queued"),
-                it.getBoolean("reachable"),
+                it.getBoolean("reachable"), it.optBoolean("canStop", it.optString("agent", CLAUDE) == CLAUDE),
             )
         }
-        _state.value = UiState(true, true, json.getString("host"), sessions = sessions, requests = requests)
+        val agents = json.optJSONArray("agents")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty()
+        _state.value = UiState(true, true, json.getString("host"), agents = agents, sessions = sessions, requests = requests)
         Alerts.update(context, requests, if (seen < 0) emptyList() else events.filter { it.seq > seen })
     }
 
@@ -249,11 +262,20 @@ object Bridge {
 
     suspend fun stop(sessionId: String) = post("/stop", JSONObject().put("sessionId", sessionId))
 
-    suspend fun newSession(path: String, text: String) =
-        post("/new", JSONObject().put("path", path).put("text", text), 40_000)
+    suspend fun newSession(agent: String, path: String, text: String) =
+        post("/new", JSONObject().put("agent", agent).put("path", path).put("text", text), 40_000)
 
-    suspend fun projects(): List<Project> = withContext(Dispatchers.IO) {
-        call("GET", "/projects", null, 10_000).getJSONArray("projects").objects()
+    suspend fun agents(): List<Agent> = withContext(Dispatchers.IO) { call("GET", "/agents", null, 15_000).agents() }
+
+    /** Adds or removes the agent's hooks on the computer. */
+    suspend fun setAgent(id: String, on: Boolean): List<Agent> =
+        post("/agents", JSONObject().put("id", id).put("on", on), 20_000).agents()
+
+    private fun JSONObject.agents() =
+        getJSONArray("agents").objects().map { Agent(it.getString("id"), it.getString("name"), it.getString("state")) }
+
+    suspend fun projects(agent: String): List<Project> = withContext(Dispatchers.IO) {
+        call("GET", "/projects?agent=$agent", null, 10_000).getJSONArray("projects").objects()
             .map { Project(it.getString("path"), it.getString("name")) }
     }
 

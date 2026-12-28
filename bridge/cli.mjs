@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// sudoclock <install|uninstall|pair|unpair|start|stop|status>
+// sudoclock <install|uninstall|agents|connect|disconnect|pair|unpair|start|stop|status>
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { AGENTS, SCRIPT, connect, isConnected, isOff, listAgents, removeHooks } from './agents.mjs';
 import { local } from './text.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -13,53 +14,9 @@ const DIR = process.env.CLAUDEWATCH_HOME || path.join(os.homedir(), '.claudewatc
 const APP = path.join(DIR, 'app');
 const SOCK = path.join(DIR, 'hook.sock');
 const OFF = path.join(DIR, 'off');
-const SETTINGS = process.env.CLAUDEWATCH_SETTINGS || path.join(os.homedir(), '.claude/settings.json');
 
-export function hooksConfig(script) {
-  const h = (mode, extra = {}) => ({ type: 'command', command: script, args: [mode], timeout: 5, ...extra });
-  const event = h('event');
-  const wait = h('wait', { asyncRewake: true, timeout: 604800 });
-  const group = (...hooks) => [{ hooks }];
-  return {
-    SessionStart: group(h('start', { timeout: 15 }), wait),
-    UserPromptSubmit: group(event, wait),
-    PreToolUse: group(event),
-    PostToolUse: group(event),
-    PostToolUseFailure: group(event),
-    PermissionRequest: group(h('decide', { timeout: 3600 })),
-    Stop: group(event, wait),
-    StopFailure: group(event),
-    Interrupt: group(event),
-    SessionEnd: group(h('event', { timeout: 2 })),
-  };
-}
-
-export function withoutOurs(hooks, script) {
-  const out = {};
-  for (const [ev, groups] of Object.entries(hooks || {})) {
-    const kept = groups
-      .map((g) => (g.hooks?.some((x) => x.command === script) ? { ...g, hooks: g.hooks.filter((x) => x.command !== script) } : g))
-      .filter((g) => !g.hooks || g.hooks.length);
-    if (kept.length) out[ev] = kept;
-  }
-  return out;
-}
-
-function editSettings(change) {
-  const real = fs.existsSync(SETTINGS) ? fs.realpathSync(SETTINGS) : SETTINGS;
-  const raw = fs.existsSync(real) ? fs.readFileSync(real, 'utf8') : '{}';
-  const conf = JSON.parse(raw); // throws before touching anything if the file is not valid JSON
-  const next = JSON.stringify(change(conf), null, 2) + '\n';
-  const backup = path.join(DIR, `settings-backup-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
-  fs.writeFileSync(backup, raw, { mode: 0o600 });
-  fs.mkdirSync(path.dirname(real), { recursive: true });
-  fs.writeFileSync(real + '.claudewatch-tmp', next, { mode: fs.existsSync(real) ? fs.statSync(real).mode & 0o777 : 0o600 });
-  fs.renameSync(real + '.claudewatch-tmp', real);
-  return backup;
-}
-
-const call = (p) => new Promise((ok, bad) => {
-  const r = http.request({ socketPath: SOCK, path: p, method: 'POST', timeout: 3000 }, (res) => {
+const call = (p, timeout = 3000) => new Promise((ok, bad) => {
+  const r = http.request({ socketPath: SOCK, path: p, method: 'POST', timeout }, (res) => {
     let d = ''; res.on('data', (c) => (d += c)); res.on('end', () => ok(d));
   });
   r.on('error', bad); r.on('timeout', () => r.destroy(new Error('timeout'))); r.end();
@@ -92,34 +49,47 @@ const quiet = process.argv.includes('--quiet');
 const say = (...a) => quiet || console.log(...a);
 const failStart = () => { console.error(local('startFailed', path.join(DIR, 'bridge.log'))); process.exitCode = 1; };
 
+async function toggle(on) {
+  const id = process.argv[3];
+  if (!Object.hasOwn(AGENTS, id || '')) { console.error(local('whichAgent', Object.keys(AGENTS).join(', '))); process.exitCode = 1; return; }
+  if (!(await start())) return failStart();
+  const r = JSON.parse(await call(`/ctl/agent?id=${id}&on=${on ? 1 : 0}`, 20_000)); // the bridge does it, so that it knows
+  if (r.error) { console.error(r.error); process.exitCode = 1; return; }
+  await commands.agents();
+  if (r.agents.find((a) => a.id === id).state === 'review') say(local('reviewHooks'));
+}
+
 const commands = {
   async install() {
     fs.mkdirSync(APP, { recursive: true, mode: 0o700 });
     await halt();
     if (path.resolve(HERE) !== path.resolve(APP)) {
-      for (const f of ['cli.mjs', 'server.mjs', 'text.mjs', 'hook.sh']) fs.copyFileSync(path.join(HERE, f), path.join(APP, f));
+      for (const f of ['cli.mjs', 'server.mjs', 'agents.mjs', 'codex.mjs', 'text.mjs', 'hook.sh']) fs.copyFileSync(path.join(HERE, f), path.join(APP, f));
     }
-    const script = path.join(APP, 'hook.sh');
-    fs.chmodSync(script, 0o755);
-    const backup = editSettings((c) => {
-      const hooks = withoutOurs(c.hooks, script);
-      for (const [ev, groups] of Object.entries(hooksConfig(script))) hooks[ev] = [...(hooks[ev] || []), ...groups];
-      return { ...c, hooks };
-    });
+    fs.chmodSync(SCRIPT, 0o755);
+    // Claude Code from the start, unless it was disconnected; the others once they have been connected.
+    for (const id of Object.keys(AGENTS)) {
+      if (!(id === 'claude' ? !isOff(id) : isConnected(id))) continue;
+      const backup = connect(id);
+      if (backup) say(local('hooksAdded', AGENTS[id].file, backup));
+    }
     fs.rmSync(OFF, { force: true });
-    say(local('hooksAdded', SETTINGS, backup));
     if (!(await start())) return failStart();
     say(local('installed'));
   },
   async uninstall() {
-    const backup = editSettings((c) => {
-      const { hooks: old, ...rest } = c;
-      const hooks = withoutOurs(old, path.join(APP, 'hook.sh'));
-      return Object.keys(hooks).length ? { ...c, hooks } : rest;
-    });
+    for (const id of Object.keys(AGENTS)) {
+      const backup = removeHooks(id);
+      if (backup) say(local('hooksRemoved', AGENTS[id].file, backup));
+    }
     await halt();
-    say(local('uninstalled', backup, DIR));
+    say(local('uninstalled', DIR));
   },
+  async agents() {
+    for (const a of await listAgents()) say(` - ${a.id}: ${a.name}, ${local(`agent_${a.state}`)}`);
+  },
+  connect: () => toggle(true),
+  disconnect: () => toggle(false),
   async start() {
     fs.rmSync(OFF, { force: true });
     if (!(await start())) return failStart();
@@ -147,7 +117,7 @@ const commands = {
     if (!s) return say(local('notRunning'));
     const seen = s.lastWatchSeen ? local('seen', Math.round((Date.now() - s.lastWatchSeen) / 1000)) : '';
     say(local('status', s.pid, s.port, s.watches.join(', '), seen));
-    for (const x of s.sessions) say(` - [${x.status}] ${x.project}: ${x.title || local('noPrompt')}`);
+    for (const x of s.sessions) say(` - [${x.status}] ${x.agent}, ${x.project}: ${x.title || local('noPrompt')}`);
   },
 };
 

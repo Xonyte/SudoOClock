@@ -1,4 +1,4 @@
-// Sudo O'Clock bridge: Claude Code hooks <-> watch. No dependencies, no cloud.
+// Sudo O'Clock bridge: hooks of the coding agents <-> watch. No dependencies, no cloud.
 //  - hooks talk to a unix socket (only this user can open it)
 //  - the watch talks HTTPS on the local network, with a pairing token and a pinned certificate
 import http from 'node:http';
@@ -8,6 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile, execFileSync } from 'node:child_process';
+import { AGENTS, connect, disconnect, findAgent, isConnected, isOff, listAgents, trustedProjects } from './agents.mjs';
+import { activeCodex } from './codex.mjs';
 import { isMsg, local, msg, render, requestLang, systemLang } from './text.mjs';
 
 const DIR = process.env.CLAUDEWATCH_HOME || path.join(os.homedir(), '.claudewatch');
@@ -20,6 +22,8 @@ const WATCH_POLL_MS = 25_000;
 const QUIET_POLL_MS = 240_000; // app closed: the watch sleeps between one answer and the next
 const NOTIFY_DELAY_MS = Number(process.env.CLAUDEWATCH_NOTIFY_DELAY || 4000); // time to answer on the Mac first
 const DETAIL_MAX = 2500;
+const BLIND_HOLD_MS = 30_000; // how long Codex waits for the watch when we cannot tell if someone is at the computer
+const FAILED_MS = Number(process.env.CLAUDEWATCH_FAILED || 20_000); // Codex tries again by itself: only then is it an error
 const LONG_TURN_MS = 30_000; // shorter turns do not buzz the wrist, unless started from it
 
 fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
@@ -69,42 +73,63 @@ function changed() {
 }
 
 function pushEvent(type, s, text) {
-  events.push({ seq: ++seq, type, sessionId: s.id, project: s.project, text: clip(text, 600) });
+  events.push({ seq: ++seq, type, sessionId: s.id, agent: AGENTS[s.agent].name, project: s.project, text: clip(text, 600) });
   events = events.slice(-20);
 }
 
+const agentOf = (req) => (Object.hasOwn(AGENTS, req?.headers['x-agent'] || '') ? req.headers['x-agent'] : 'claude');
+
 function getSession(input, req) {
   const id = input.session_id;
-  if (!id) return null;
-  let s = sessions.get(id);
-  if (!s) {
-    s = { id, status: 'idle', title: '', last: '', activity: '', updated: Date.now(),
-      queue: [], stop: false, turnStart: 0, fromWatch: false, waiter: null, waiterId: null, retired: new Set() };
-    sessions.set(id, s);
-    const text = started.get(id.slice(0, 8));
-    if (text) adopt(s, text);
-  }
-  if (!s.cwd) { // Claude may have moved to a subfolder since: prefer where the session was opened
-    s.cwd = Buffer.from(req?.headers['x-project'] || '', 'latin1').toString('utf8') || input.cwd;
-    if (s.cwd) s.project = path.basename(s.cwd) || '/';
-  }
-  s.project ||= 'Claude';
-  const pid = Number(req?.headers['x-claude-pid']);
-  if (pid > 1) s.pid = pid;
+  if (!id || isOff(agentOf(req))) return null; // disconnected, but a session opened before still runs our hooks
+  const agent = agentOf(req);
+  const s = sessions.get(id) || createSession(id, agent);
+  if (s.agent !== agent) return null;
+  if (agent === 'codex') s.hooked = true;
+  const project = agent === 'claude' && req.headers['x-project'];
+  setProject(s, project ? Buffer.from(project, 'latin1').toString('utf8') : input.cwd);
+  const pid = Number(req.headers['x-agent-pid']);
+  if (pid > 1 && !s.discovered) s.pid = pid;
   s.updated = Date.now();
   return s;
 }
 
+function createSession(id, agent) {
+  const s = { id, agent, status: 'idle', title: '', last: '', activity: '', updated: Date.now(),
+    queue: [], stop: false, turnStart: 0, fromWatch: false, waiter: null, waiterId: null, retired: new Set() };
+  sessions.set(id, s);
+  const text = startedText(s);
+  if (text) adopt(s, text);
+  return s;
+}
+
+function setProject(s, cwd) {
+  s.cwd ||= cwd;
+  s.project = s.cwd ? path.basename(s.cwd) || '/' : AGENTS[s.agent].name;
+}
+
 // ---------- pending requests ----------
-function finish(r, body) {
+/** Closes a request with a decision, or with null to leave it to the computer. */
+function finish(r, d) {
   if (!requests.delete(r.id)) return;
   clearTimeout(r.timer);
-  if (!r.res.writableEnded && !r.res.destroyed) r.res.end(body ? JSON.stringify(body) : '');
+  clearInterval(r.watching);
+  r.reply(d);
   changed();
 }
 const withdraw = (pred) => { for (const r of [...requests.values()]) if (pred(r)) finish(r, null); };
 
-const decision = (d) => ({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: d } });
+const hookReply = (agent, res) => (d) => {
+  if (res.writableEnded || res.destroyed) return;
+  if (!d) return res.end('');
+  // Codex refuses the whole answer when it finds a field it does not know.
+  const decision = agent !== 'codex' ? d : d.behavior === 'allow' ? { behavior: 'allow' } : { behavior: 'deny', message: d.message };
+  res.end(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } }));
+};
+
+/** The files a Codex patch touches. */
+const patched = (patch) => [...String(patch || '').matchAll(/^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$/gm)]
+  .map(([, what, file]) => ({ file: file.trim(), gone: what === 'Delete File' }));
 
 function describe(tool, i = {}) {
   switch (tool) {
@@ -119,6 +144,11 @@ function describe(tool, i = {}) {
     case 'WebFetch': return { summary: msg('opensPage'), detail: i.url || '' };
     case 'WebSearch': return { summary: msg('searches'), detail: i.query || '' };
     case 'ExitPlanMode': return { summary: msg('plan'), detail: i.plan || '' };
+    case 'apply_patch': {
+      const names = [...new Set(patched(i.command).map((p) => path.basename(p.file)))];
+      return { summary: msg('changes', names.join(', ')), detail: i.command || '' };
+    }
+    case 'request_user_input': return { summary: msg('questionThere'), detail: '' };
     case 'AskUserQuestion': return { summary: i.questions?.[0]?.question || msg('question'), detail: '' };
     default: return { summary: tool, detail: JSON.stringify(i, null, 1) };
   }
@@ -136,9 +166,15 @@ function realPath(p) { // resolves links even when the file does not exist yet
 }
 function isRisky(tool, input, cwd, detail) {
   if (tool === 'AskUserQuestion' || READ_ONLY.has(tool)) return false;
-  if (!EDITS.has(tool) || detail.length > DETAIL_MAX || !cwd) return true;
+  if (detail.length > DETAIL_MAX || !cwd) return true;
+  if (tool === 'apply_patch') {
+    const files = patched(input.command);
+    return !files.length || files.some((p) => p.gone || isRiskyFile(p.file, cwd));
+  }
   const file = input.file_path || input.notebook_path;
-  if (!file) return true;
+  return !EDITS.has(tool) || !file || isRiskyFile(file, cwd);
+}
+function isRiskyFile(file, cwd) {
   const root = realPath(cwd), home = realPath(os.homedir());
   const rel = path.relative(root, realPath(path.resolve(cwd, file)));
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return true; // outside the project
@@ -154,7 +190,7 @@ function answerRequest(b) {
   const r = requests.get(b.id);
   if (!r) return [410, { error: msg('handled') }];
   if (b.behavior === 'deny') {
-    finish(r, decision({ behavior: 'deny', message: b.message ? `The user denied this from their watch and said: ${b.message}` : 'The user denied this from their watch.' }));
+    finish(r, { behavior: 'deny', message: b.message ? `The user denied this from their watch and said: ${b.message}` : 'The user denied this from their watch.' });
     return [200, { ok: true }];
   }
   if (b.behavior !== 'allow') return [400, { error: msg('badRequest') }];
@@ -172,7 +208,7 @@ function answerRequest(b) {
     d.updatedInput = r.input;
   }
   if (b.always && r.always) d.updatedPermissions = [r.always];
-  finish(r, decision(d));
+  finish(r, d);
   return [200, { ok: true }];
 }
 
@@ -181,22 +217,45 @@ function onEvent(input, req) {
   const s = getSession(input, req);
   if (!s) return '';
   const mine = (r) => r.sessionId === s.id;
+  const codex = s.agent === 'codex';
+  // Subagents share the parent session id. Their retries must not finish the parent's turn.
+  if (codex && input.hook_event_name === 'PostModelRequest' &&
+      (input.agent_id || (input.turn_id && s.turnId && input.turn_id !== s.turnId))) return '';
+  if (input.hook_event_name !== 'PostModelRequest' && !input.agent_id) clearTimeout(s.failing); // it goes on: the error was not the last word
   switch (input.hook_event_name) {
-    case 'SessionStart': break;
+    case 'SessionStart':
+      // Codex says nothing about the conversation that /clear leaves behind. Its windows may share one process:
+      // take the last one used in that folder, and only if it is at rest.
+      if (codex && input.source === 'clear') {
+        const left = [...sessions.values()].filter((o) => o !== s && o.agent === 'codex' && !o.discovered && o.pid === s.pid && o.cwd === s.cwd).sort((a, b) => b.updated - a.updated)[0];
+        if (left?.status === 'idle') dropSession(left);
+      }
+      break;
     case 'UserPromptSubmit': {
       const p = String(input.prompt || '');
       if (p && !p.startsWith('<') && !p.includes(MARK)) {
-        s.fromWatch = p.trim() === started.get(s.id.slice(0, 8));
+        s.fromWatch = p.trim() === startedText(s);
         s.title = oneLine(p, 90);
       }
-      s.status = 'busy'; s.activity = msg('thinking'); s.turnStart = Date.now(); s.stop = false;
+      s.turnId = input.turn_id;
+      s.status = 'busy'; s.activity = msg('thinking'); s.turnStart = Date.now(); s.stop = s.refused = false;
       withdraw(mine);
       break;
     }
     case 'PreToolUse':
       if (s.status !== 'busy') { s.status = 'busy'; s.turnStart = Date.now(); }
       s.activity = oneLine(describe(input.tool_name, input.tool_input).summary, 90);
+      if (codex && s.stop) { // it cannot be interrupted from a hook: refuse every action until it gives up
+        s.refused = true;
+        changed();
+        return JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+          permissionDecisionReason: 'The user pressed Stop on their watch. Do not run anything else: end your turn now.' } });
+      }
       break;
+    case 'PostModelRequest': // Codex: the only sign of a turn that ends with an error
+      clearTimeout(s.failing);
+      if (input.status === 'failed') s.failing = setTimeout(() => endTurn(s, true, errorText(input.error)), FAILED_MS).unref();
+      return '';
     case 'PostToolUse': case 'PostToolUseFailure': {
       // Answered on the computer: Claude Code leaves our hook running, so withdraw it ourselves.
       const same = JSON.stringify(input.tool_input);
@@ -205,22 +264,15 @@ function onEvent(input, req) {
       break;
     }
     case 'Stop': case 'StopFailure': case 'Interrupt': {
-      const long = s.turnStart && Date.now() - s.turnStart > LONG_TURN_MS;
-      const failed = input.hook_event_name === 'StopFailure';
-      withdraw(mine);
-      s.status = 'idle'; s.activity = ''; s.stop = false;
-      if (input.last_assistant_message) s.last = clip(plain(input.last_assistant_message), 3000);
-      if (failed) s.last = clip(input.last_assistant_message || msg('failed', input.error || 'API'), 3000);
-      if (input.hook_event_name !== 'Interrupt' && (long || s.fromWatch) && !s.queue.length) {
-        pushEvent(failed ? 'error' : 'done', s, s.last);
-      }
-      s.turnStart = 0;
+      const stopped = s.refused;
+      endTurn(s, input.hook_event_name === 'StopFailure', input.error || '', plain(input.last_assistant_message), input.hook_event_name === 'Interrupt' || stopped);
+      if (stopped) s.last = msg('stopped');
       break;
     }
     case 'SessionEnd': dropSession(s); break;
   }
   changed();
-  if (s.stop && ['PreToolUse', 'PostToolUse', 'PostToolUseFailure'].includes(input.hook_event_name)) {
+  if (!codex && s.stop && ['PreToolUse', 'PostToolUse', 'PostToolUseFailure'].includes(input.hook_event_name)) {
     s.stop = false; s.status = 'idle'; s.activity = ''; s.last = msg('stopped');
     changed();
     return JSON.stringify({ continue: false, stopReason: local('stopReason') });
@@ -228,23 +280,65 @@ function onEvent(input, req) {
   return '';
 }
 
+function endTurn(s, failed, error, last, silent) {
+  const long = s.turnStart && Date.now() - s.turnStart > LONG_TURN_MS;
+  withdraw((r) => r.sessionId === s.id);
+  s.status = 'idle'; s.activity = ''; s.stop = s.refused = false;
+  if (last) s.last = clip(last, 3000);
+  else if (failed) s.last = clip(msg('failed', error || 'API'), 3000);
+  if (!silent && (long || s.fromWatch) && !s.queue.length) pushEvent(failed ? 'error' : 'done', s, s.last);
+  s.turnStart = 0;
+  changed();
+}
+const errorText = (e) => { try { return JSON.parse(e).error.message; } catch { return oneLine(e, 200); } };
+
+/** Seconds since someone last touched this computer, or null when there is no way to know. */
+const idleSeconds = () => new Promise((ok) => {
+  const [cmd, args, read] = process.env.CLAUDEWATCH_IDLE ? [process.env.CLAUDEWATCH_IDLE, [], (out) => parseFloat(out)]
+    : process.platform === 'darwin' ? ['/usr/sbin/ioreg', ['-c', 'IOHIDSystem', '-r', '-d', '1', '-k', 'HIDIdleTime'], (out) => /"HIDIdleTime" = (\d+)/.exec(out)?.[1] / 1e9]
+    : ['xprintidle', [], (out) => parseFloat(out) / 1000];
+  execFile(cmd, args, { timeout: 2000 }, (err, out) => { const n = err ? NaN : read(out); ok(Number.isFinite(n) ? n : null); });
+});
+
+/**
+ * Codex shows its own prompt only once our hook has answered. So it waits for the watch while nobody is at the computer,
+ * and gets the request back at the first touch of the mouse or keyboard.
+ */
+function giveBackWhenHere(r, remote) {
+  r.watching = setInterval(async () => {
+    if (!tokens.length || Date.now() - watchSeen() > 60_000) return finish(r, null);
+    const waited = (Date.now() - r.created) / 1000;
+    const idle = remote ? null : await idleSeconds();
+    if (idle === null ? waited * 1000 > BLIND_HOLD_MS : idle < waited - 0.5) finish(r, null);
+  }, 1000);
+}
+
 function onDecide(input, req, res) {
   const s = getSession(input, req);
   // Headless runs have no dialog on the computer: do not hang them when nobody is watching.
   const interactive = (req.headers['x-entrypoint'] || 'cli') === 'cli';
   if (!s || !tokens.length || (!interactive && Date.now() - watchSeen() > 120_000)) return res.end('');
+  if (s.agent === 'codex') {
+    if (s.stop) return hookReply(s.agent, res)({ behavior: 'deny', message: 'Stopped from the watch.' });
+    if (Date.now() - watchSeen() > 60_000) return res.end(''); // it would only keep the prompt away
+  }
   const tool = input.tool_name;
   const { summary, detail } = describe(tool, input.tool_input);
   const special = tool === 'AskUserQuestion' || tool === 'ExitPlanMode';
-  const always = special ? null : (input.permission_suggestions || [])
+  const always = special || s.agent === 'codex' ? null : (input.permission_suggestions || [])
     .find((u) => (u.type === 'addRules' && u.behavior === 'allow') || u.type === 'addDirectories') || null;
-  const r = { id: crypto.randomUUID(), sessionId: s.id, project: s.project, tool, input: input.tool_input || {},
-    summary: oneLine(summary, 140), detail: clip(detail, DETAIL_MAX), always,
-    risky: isRisky(tool, input.tool_input || {}, s.cwd, detail), notify: false, created: Date.now(), res };
+  const r = addRequest(s, { tool, input: input.tool_input || {}, summary: oneLine(summary, 140), detail: clip(detail, DETAIL_MAX), always,
+    risky: isRisky(tool, input.tool_input || {}, s.cwd, detail), reply: hookReply(s.agent, res) });
+  res.on('close', () => finish(r, null));
+  if (s.agent === 'codex') giveBackWhenHere(r, !!req.headers['x-remote']);
+}
+
+function addRequest(s, more) {
+  const r = { id: crypto.randomUUID(), sessionId: s.id, project: s.project, notify: false, created: Date.now(), ...more };
   r.timer = setTimeout(() => { r.notify = true; changed(); }, s.fromWatch ? 0 : NOTIFY_DELAY_MS);
   requests.set(r.id, r);
-  res.on('close', () => finish(r, null));
   changed();
+  return r;
 }
 
 const MARK = "Sudo O'Clock message";
@@ -253,7 +347,7 @@ const wrap = (text) => `[${MARK}] The user dictated or typed this on their smart
 
 function onWait(input, req, res, url) {
   const s = getSession(input, req);
-  if (!s) return res.end('release');
+  if (!s || s.agent !== 'claude') return res.end('release');
   const id = url.searchParams.get('id');
   if (s.retired.has(id)) return res.end('release');
   if (id !== s.waiterId) { // a newer hook takes over; the old one is told to go
@@ -287,6 +381,7 @@ function flush(s) {
 function dropSession(s) {
   withdraw((r) => r.sessionId === s.id);
   s.waiter?.('release');
+  clearTimeout(s.failing);
   sessions.delete(s.id);
 }
 
@@ -298,24 +393,6 @@ setInterval(() => {
 }, 15_000).unref();
 
 // ---------- watch side ----------
-function trustedProjects() {
-  // Only folders already trusted in Claude Code, most recently used first.
-  try {
-    const conf = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.claude.json'), 'utf8'));
-    const known = conf.projects || {};
-    const trusted = (p) => known[p]?.hasTrustDialogAccepted || (path.dirname(p) !== p && trusted(path.dirname(p)));
-    return Object.keys(known)
-      .filter((p) => p !== os.homedir() && !p.includes('/.claude/worktrees/') && trusted(p))
-      .map((p) => {
-        const t = path.join(os.homedir(), '.claude/projects', p.replace(/[^a-zA-Z0-9]/g, '-'));
-        let used = 0; try { fs.statSync(p); used = fs.statSync(t).mtimeMs; } catch { }
-        return { path: p, name: path.basename(p), used };
-      })
-      .filter((p) => p.used).sort((a, b) => b.used - a.used).slice(0, 15)
-      .map(({ path: p, name }) => ({ path: p, name }));
-  } catch { return []; }
-}
-
 const watchSeen = () => (pollers.size ? Date.now() : lastWatchSeen);
 // With the app closed a request exists only once it is worth an alert: until then it may be answered on the computer.
 const visible = (quiet) => [...requests.values()].filter((r) => !quiet || r.notify);
@@ -324,14 +401,15 @@ const statusOf = (s, quiet) => (visible(quiet).some((r) => r.sessionId === s.id)
 function snapshot(quiet = false, lang = systemLang()) {
   const t = (v) => render(v, lang);
   return {
-    rev, seq, host: HOST, events: events.map((e) => ({ ...e, text: t(e.text) })),
+    rev, seq, host: HOST, agents: [...connected].map((id) => AGENTS[id].name), events: events.map((e) => ({ ...e, text: t(e.text) })),
     sessions: [...sessions.values()].sort((a, b) => b.updated - a.updated).map((s) => ({
-      id: s.id, project: s.project, title: s.title, last: t(s.last), activity: t(s.activity),
+      id: s.id, agent: AGENTS[s.agent].name, project: s.project, title: s.title, last: t(s.last), activity: t(s.activity),
       status: statusOf(s, quiet), stopping: s.stop, queued: s.queue.length,
-      reachable: !!s.waiter || Date.now() - (s.waiterSeen || 0) < 5000,
+      reachable: s.agent === 'claude' && (!!s.waiter || Date.now() - (s.waiterSeen || 0) < 5000),
+      canStop: s.agent === 'claude' || !!s.hooked,
     })),
     requests: visible(quiet).map((r) => ({
-      id: r.id, sessionId: r.sessionId, project: r.project, tool: r.tool, summary: t(r.summary), detail: t(r.detail),
+      id: r.id, sessionId: r.sessionId, agent: AGENTS[sessions.get(r.sessionId)?.agent || 'claude'].name, project: r.project, tool: r.tool, summary: t(r.summary), detail: t(r.detail),
       notify: r.notify, risky: r.risky, always: r.always ? t(describeRule(r.always)) : '',
       questions: r.tool === 'AskUserQuestion' ? (r.input.questions || []).map((q) => ({
         question: q.question, multi: !!q.multiSelect,
@@ -354,19 +432,76 @@ function longPoll(req, res, url) {
   res.on('close', stop);
 }
 
-function findClaude() {
-  const own = path.join(os.homedir(), '.local/bin/claude');
-  return process.env.CLAUDEWATCH_CLAUDE || (fs.existsSync(own) ? own : 'claude');
+// ---------- agents ----------
+let connected = new Set();
+let scanning = false;
+function checkConnected() {
+  connected = new Set(Object.keys(AGENTS).filter(isConnected));
+  changed();
+  if (connected.has('codex')) refreshCodex();
+}
+
+// Hooks have no replay. Reconcile already-open threads on startup and after reconnecting.
+// Never synthesize permission requests, replies or notifications from the local inventory.
+async function refreshCodex() {
+  if (scanning || !connected.has('codex')) return;
+  scanning = true;
+  const before = connected;
+  try {
+    const threads = await activeCodex();
+    if (connected !== before) return;
+    const seen = new Set();
+    for (const t of threads) {
+      seen.add(t.id);
+      const s = sessions.get(t.id) || createSession(t.id, 'codex');
+      if (s.agent !== 'codex') continue;
+      s.discovered = true;
+      s.missed = false;
+      s.pid = t.pid;
+      setProject(s, t.cwd);
+      if (!s.hooked) {
+        s.updated = t.updated || s.updated;
+        s.title = oneLine(t.title, 90);
+        s.status = t.busy ? 'busy' : 'idle';
+        s.turnStart = t.busy ? s.turnStart || Date.now() : 0;
+      } else if (!s.title && t.title) s.title = oneLine(t.title, 90);
+    }
+    for (const s of sessions.values()) {
+      if (!s.discovered || seen.has(s.id)) continue;
+      if (s.missed) dropSession(s);
+      else s.missed = true; // allow for a lock being reopened during a resume
+    }
+    changed();
+  } catch { /* lsof or local metadata unavailable: hooks still work */ }
+  finally { scanning = false; }
+}
+setInterval(refreshCodex, Number(process.env.CLAUDEWATCH_SCAN_MS || 10_000)).unref();
+
+async function setAgent(id, on) {
+  if (!Object.hasOwn(AGENTS, id || '')) return [400, { error: msg('unknownAgent') }];
+  if (on && !findAgent(id)) return [404, { error: msg('agentMissing', AGENTS[id].name) }];
+  const backup = (on ? connect : disconnect)(id);
+  log(on ? 'connected' : 'disconnected', id, backup || '(already so)');
+  if (!on) for (const s of [...sessions.values()]) if (s.agent === id) dropSession(s);
+  checkConnected();
+  return [200, { agents: await listAgents() }];
 }
 
 function startSession(b, res) {
+  const agent = b.agent || 'claude'; // older apps know only that one
+  if (!Object.hasOwn(AGENTS, agent)) return json(res, 400, { error: msg('unknownAgent') });
+  if (agent === 'codex') return json(res, 409, { error: msg('codexLocal') });
   const text = String(b.text || '').trim();
-  const project = trustedProjects().find((p) => p.path === b.path);
+  const project = trustedProjects(agent).find((p) => p.path === b.path);
   if (!text || !project) return json(res, 400, { error: msg('badProject') });
+  return startClaude(project, text, res);
+}
+
+function startClaude(project, text, res) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^CLAUDE(CODE|_CODE|_EFFORT|_PROJECT)/.test(k)));
   const extra = process.env.CLAUDEWATCH_CLAUDE_ARGS ? JSON.parse(process.env.CLAUDEWATCH_CLAUDE_ARGS) : [];
   // execFile: no shell. "--" keeps dictated text from being read as a flag.
-  execFile(findClaude(), ['--bg', ...extra, '--', text], { cwd: project.path, env, timeout: 30_000 }, (err, out, errOut) => {
+  execFile(findAgent('claude') || 'claude', ['--bg', ...extra, '--', text], { cwd: project.path, env, timeout: 30_000 }, (err, out, errOut) => {
     if (err) { log('new session failed', errOut || err.message); return json(res, 500, { error: oneLine(errOut || err.message, 200) }); }
     const short = /claude (?:attach|logs|stop) ([0-9a-f]{8})/.exec(out)?.[1];
     if (short) {
@@ -376,7 +511,8 @@ function startSession(b, res) {
     json(res, 200, { ok: true });
   });
 }
-const started = new Map(); // short id -> prompt, for sessions born on the watch
+const started = new Map(); // id (Claude Code gives only its start) -> prompt, for sessions born on the watch
+const startedText = (s) => s.agent === 'claude' ? started.get(s.id.slice(0, 8)) : undefined;
 const adopt = (s, text) => { s.fromWatch = true; s.title = oneLine(text, 90); changed(); };
 
 function sessionAction(b, action) {
@@ -388,18 +524,21 @@ function sessionAction(b, action) {
 const promptSession = (b) => sessionAction(b, (s) => {
   const text = String(b.text || '').trim();
   if (!text) return [400, { error: msg('emptyMessage') }];
+  if (s.agent === 'codex') return [409, { error: msg('codexLocal') }];
   s.queue.push(text); s.title = oneLine(text, 90); s.fromWatch = true;
   flush(s); changed();
   return [200, { ok: true, queued: s.queue.length > 0 }];
 });
 
 const stopSession = (b) => sessionAction(b, (s) => {
+  if (s.agent === 'codex' && !s.hooked) return [409, { error: msg('reviewFirst') }];
   const pending = [...requests.values()].filter((r) => r.sessionId === s.id);
   if (pending.length) {
-    for (const r of pending) finish(r, decision({ behavior: 'deny', message: 'Stopped from the watch.', interrupt: true }));
-    s.status = 'idle'; s.activity = '';
+    for (const r of pending) finish(r, { behavior: 'deny', message: 'Stopped from the watch.', interrupt: true });
+    if (s.agent === 'codex') s.stop = s.refused = true; // the refusal alone does not end its turn
+    else { s.status = 'idle'; s.activity = ''; }
   } else if (s.status === 'busy') s.stop = true; // applied at the next tool call
-  s.queue = [];
+  if (s.agent !== 'codex') s.queue = [];
   changed();
   return [200, { ok: true }];
 });
@@ -507,6 +646,7 @@ const hookServer = http.createServer(safe(async (req, res, url) => {
     pairing = { code: String(crypto.randomInt(0, 1e6)).padStart(6, '0'), expires: Date.now() + 5 * 60_000, tries: 5 };
     return json(res, 200, { code: pairing.code, port: PORT, ips: lanIps() });
   }
+  if (url.pathname === '/ctl/agent') return json(res, ...await setAgent(url.searchParams.get('id'), url.searchParams.get('on') === '1'));
   if (url.pathname === '/ctl/unpair') { tokens = []; saveTokens(); return json(res, 200, { ok: true }); }
   if (url.pathname === '/ctl/stop') { res.end('ok'); return shutdown(); }
   json(res, 404, {});
@@ -527,6 +667,7 @@ function certificate() {
   return { key: fs.readFileSync(key), cert: fs.readFileSync(cert) };
 }
 
+checkConnected();
 const identity = certificate();
 const PIN = new crypto.X509Certificate(identity.cert).fingerprint256.replaceAll(':', '').toLowerCase(); // as the watch computes it
 
@@ -539,10 +680,12 @@ const watchServer = https.createServer(identity, safe(async (req, res, url) => {
   if (!authorized(req)) return json(res, 401, { error: msg('notPaired') });
   lastWatchSeen = Date.now();
   if (route === 'GET /state') return longPoll(req, res, url);
-  if (route === 'GET /projects') return json(res, 200, { projects: trustedProjects() });
+  if (route === 'GET /projects') return json(res, 200, { projects: trustedProjects(url.searchParams.get('agent') || 'claude') });
+  if (route === 'GET /agents') { checkConnected(); return json(res, 200, { agents: await listAgents() }); }
   const b = await readBody(req, 65536);
   if (route === 'POST /answer') return json(res, ...answerRequest(b));
-  if (route === 'POST /prompt') return json(res, ...promptSession(b));
+  if (route === 'POST /prompt') return json(res, ...await promptSession(b));
+  if (route === 'POST /agents') return json(res, ...await setAgent(b.id, b.on === true));
   if (route === 'POST /stop') return json(res, ...stopSession(b));
   if (route === 'POST /new') return startSession(b, res);
   json(res, 404, { error: msg('notFound') });

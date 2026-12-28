@@ -1,13 +1,14 @@
 #!/bin/sh
-# Sudo O'Clock hook. Usage: hook.sh start|event|decide|wait   (hook JSON on stdin)
-# Never breaks Claude Code: if the bridge is not running, every mode exits 0 silently.
+# Sudo O'Clock hook. Usage: hook.sh start|event|decide|wait [agent]   (hook JSON on stdin)
+# Never breaks the agent: if the bridge is not running, every mode exits 0 silently.
 DIR="${CLAUDEWATCH_HOME:-$HOME/.claudewatch}"
 SOCK="$DIR/hook.sock"
 HERE=$(cd "$(dirname "$0")" && pwd)
-CLAUDE_PID=$PPID
+AGENT_PID=$PPID
+AGENT=${2:-claude}
 
 post() { # path, max seconds
-  curl -s -m "$2" --unix-socket "$SOCK" -H "X-Claude-Pid: $CLAUDE_PID" \
+  curl -q -fs --noproxy '*' -m "$2" --unix-socket "$SOCK" -H "X-Agent-Pid: $AGENT_PID" -H "X-Agent: $AGENT" -H "X-Remote: ${SSH_CONNECTION:+1}" \
     -H "X-Entrypoint: ${CLAUDE_CODE_ENTRYPOINT:-}" -H "X-Project: ${CLAUDE_PROJECT_DIR:-}" -H 'Content-Type: application/json' \
     --data-binary @- "http://bridge$1"
 }
@@ -28,7 +29,7 @@ case "$1" in
     INPUT=$(cat)
     FAILS=0
     ID="$$-$(date +%s)"
-    while kill -0 "$CLAUDE_PID" 2>/dev/null; do
+    while kill -0 "$AGENT_PID" 2>/dev/null; do
       if OUT=$(printf '%s' "$INPUT" | post "/hook/wait?id=$ID" 60 2>/dev/null); then
         FAILS=0
         case "$OUT" in

@@ -1,19 +1,24 @@
 # Sudo O'Clock
 
-Control [Claude Code](https://code.claude.com) from your Wear OS smartwatch.
+Control your coding agents from your Wear OS smartwatch: [Claude Code](https://code.claude.com) and
+[Codex](https://developers.openai.com/codex), even at the same time.
 
-Everything stays local: the watch talks directly to your computer over your home network. No account, no cloud,
-no extra paid service.
+The watch talks directly to your computer over your home network. Sudo O'Clock needs no account or API key.
+The Codex integration only monitors local sessions and handles hook events. It never submits a prompt or starts a model
+request. The agent you run on your computer still uses its own provider and plan.
 
 From the watch you can:
 
-- approve or deny permission requests, and tell Claude what to do instead
-- answer Claude's questions
-- read the last reply and type or dictate the next message, once Claude has finished or was stopped
+- choose which agents to follow, and connect them
+- pick an agent to see only its open sessions (with a single agent connected, they are on the first screen)
+- approve or deny permission requests, and tell the agent what to do instead
+- answer Claude Code questions
+- read the last reply and, in Claude Code, type or dictate the next message
 - stop a session
-- start a new session in one of your projects
-- see what Claude is doing on the watch face, even with the app closed
-- get an alert when Claude needs you or is done: the screen lights up right on the request
+- start a new Claude Code session in one of your projects
+- see what the agent is doing on the watch face, even with the app closed
+- get an alert when an agent needs you or is done: the screen lights up right on the request
+- pick a color theme: Clay, Ocean, Violet, Rose or Mono
 
 Available in English and Italian: the app follows the language of the watch, while the dialog and the commands on the
 computer follow the language of the system.
@@ -21,7 +26,8 @@ computer follow the language of the system.
 ## Requirements
 
 - A watch with **Wear OS 3 or later**
-- A computer with [Claude Code](https://code.claude.com) and [Node.js](https://nodejs.org) (tested with Node 24)
+- A computer with [Node.js](https://nodejs.org) (tested with Node 24) and at least one agent: Claude Code or Codex
+  (tested with Codex CLI 0.172). For already-open Codex sessions, use Node 24 and `lsof` (included on macOS).
   - **macOS**: tested
   - **Linux**: should work, but is untested; it also needs `curl`, `openssl`, `zenity` and `avahi-utils`
   - **Windows**: not supported
@@ -39,7 +45,7 @@ Download this repository (**Code > Download ZIP**, or `git clone`), open a termi
 ```
 
 This copies the bridge (the small program the watch talks to) to `~/.claudewatch` and adds its hooks to
-`~/.claude/settings.json`, after saving a backup. Your other hooks are left alone. If macOS asks whether `node` may
+`~/.claude/settings.json`, after saving a backup. Your other hooks are left alone. Codex is connected later, from the watch. If macOS asks whether `node` may
 accept incoming connections, allow it.
 
 ### 2. Install the app on the watch
@@ -107,6 +113,16 @@ The app is not on the Play Store, so you install it from the computer over Wi-Fi
 
 That's it. From now on, just open Claude Code and the session shows up on the watch.
 
+### 4. Connect Codex (optional)
+
+1. On the watch, open **Agents** and turn on **Codex**, or run `./sudoclock connect codex`. This adds the hooks to
+   `~/.codex/hooks.json`, after saving a backup.
+2. Within about 10 seconds the watch lists sessions currently loaded by local Codex processes, including sessions
+   opened before the bridge started. Each entry shows the session title, project and status.
+3. For live activity, replies and permission requests, open **Settings → Hooks** in Codex Desktop or type `/hooks`
+   in the CLI and review the [hooks](https://developers.openai.com/codex/hooks/) added by Sudo O'Clock.
+   If a running session has not picked them up, reopen it after approval.
+
 If the computer has no screen, run `./sudoclock pair` and enter the code on the watch. If the computer is not found, tap
 **Enter address**.
 
@@ -115,12 +131,14 @@ If the computer has no screen, run `./sudoclock pair` and enter the code on the 
 | Command | What it does |
 | --- | --- |
 | `./sudoclock status` | shows the bridge status, linked watches and sessions |
+| `./sudoclock agents` | shows the agents and whether they are connected |
+| `./sudoclock connect` / `disconnect` `claude` or `codex` | connects / disconnects an agent, like **Agents** on the watch |
 | `./sudoclock stop` / `start` | pauses / resumes |
 | `./sudoclock pair` | shows a pairing code, for when the dialog cannot be shown |
 | `./sudoclock unpair` | unlinks all watches (do this if you lose one) |
-| `./sudoclock uninstall` | removes the hooks from Claude Code |
+| `./sudoclock uninstall` | removes the hooks from every agent |
 
-The bridge starts by itself when you open Claude Code. After restarting the computer, run `./sudoclock start` if you want
+The bridge starts by itself when you open a connected agent. After restarting the computer, run `./sudoclock start` if you want
 it running before you open a session.
 
 ## Updating and uninstalling
@@ -133,15 +151,29 @@ the certificate, the linked watches and the settings backups.
 
 ## Good to know
 
-- Only sessions opened after the installation show up.
+- Claude Code sessions appear when they send a hook event after connection.
 - The watch follows one computer at a time. To switch, tap **Unlink computer**.
 - The computer must be awake and on the same Wi-Fi network as the watch.
-- **Stop** takes effect at Claude's next action: it does not interrupt a command that is already running.
-- New sessions start in the background (`claude --bg`); list them on the computer with `claude agents`. In Git projects
+- **Stop** takes effect at the agent's next action: it does not interrupt a command that is already running.
+- New Claude Code sessions start in the background (`claude --bg`); list them on the computer with `claude agents`. In Git projects
   they work in a separate worktree.
 - A permission request becomes an alert after 4 seconds, so you have time to answer on the computer. You only get a "done"
   alert for work that took over 30 seconds or was started from the watch.
 - In `auto` mode Claude Code approves almost everything by itself, so the watch mostly receives questions.
+
+**Codex**
+
+- Codex shows its own prompt only after its hooks have answered. So a request waits for the watch while nobody is at the
+  computer, and goes back to the computer as soon as you move the mouse or press a key. Over SSH, or on Linux without
+  `xprintidle`, it goes back after 30 seconds.
+- If another tool also hooks into Codex's permission requests, Codex waits for that one too before acting on your answer.
+- Start sessions, send messages and answer questions in Codex on the computer. The watch can approve or deny individual
+  permission requests. **Stop** asks Codex to finish by denying subsequent tool calls when the hooks are active.
+- The bridge checks every 10 seconds for thread locks or session files held open by Codex under `CODEX_HOME`.
+  It reads title, folder and turn status from local SQLite metadata for those IDs only. Loaded sessions can remain
+  visible while idle. Closed sessions disappear after two missed checks or a session-end event.
+- This discovery method depends on local Codex file formats. If process information or metadata is unavailable,
+  the watch may show fewer details or only sessions seen through hooks. Remote and cloud sessions are not scanned.
 
 **Alerts and battery**
 
@@ -155,7 +187,7 @@ the certificate, the linked watches and the settings backups.
 
 ## Security
 
-- **Anyone holding the linked watch can make Claude run commands on your computer.** Keep a screen lock on the watch, and
+- **Anyone holding the linked watch can make your agents run commands on your computer.** Keep a screen lock on the watch, and
   run `./sudoclock unpair` if you lose it.
 - Traffic is encrypted (HTTPS), and the app only accepts the certificate it saw when it was linked. The number you compare
   while linking comes from that certificate, so a different number means something is wrong.
@@ -163,9 +195,11 @@ the certificate, the linked watches and the settings backups.
 
 ## Development
 
-- `bridge/hook.sh`: the Claude Code hook. `PermissionRequest` waits for the watch's answer while the normal prompt stays
-  open on the computer. An `asyncRewake` hook stays waiting and wakes the session with your message.
+- `bridge/hook.sh`: the hook, the same for every agent. In Claude Code, `PermissionRequest` waits for the watch's answer
+  while the normal prompt stays open on the computer. An `asyncRewake` hook stays waiting and wakes the session with your message.
 - `bridge/server.mjs`: the bridge, plain Node.js with no dependencies.
+- `bridge/agents.mjs`: the supported agents, with their hooks. Start here to add one.
+- `bridge/codex.mjs` discovers loaded local sessions. It uses Codex's local app-server over stdio only to check hook trust.
 - `bridge/text.mjs`: the bridge's texts in English and Italian. The app's are in `watch/app/src/main/res/values*/strings.xml`.
 - `watch/`: the watch app, in Kotlin with Compose for Wear OS.
 - The project used to be called ClaudeWatch. Internal identifiers (`local.claudewatch`, `~/.claudewatch`,
@@ -193,5 +227,5 @@ uninstall that one first. After changing anything in `bridge/`, run `./sudoclock
 
 [MIT](LICENSE)
 
-This is an unofficial personal project, not affiliated with or endorsed by Anthropic or Google. Claude is a trademark of
-Anthropic; Wear OS is a trademark of Google.
+This is an unofficial personal project, not affiliated with or endorsed by Anthropic, OpenAI or Google. Claude is a trademark of
+Anthropic; Codex is a trademark of OpenAI; Wear OS is a trademark of Google.

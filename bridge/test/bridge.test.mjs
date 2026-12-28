@@ -8,13 +8,30 @@ import https from 'node:https';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { hooksConfig, withoutOurs } from '../cli.mjs';
+import { AGENTS, withOurs, withoutOurs } from '../agents.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { openThreads } from '../codex.mjs';
 import { LANGUAGES } from '../text.mjs';
 
 const BR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-'));
+const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-')));
 const env = { ...process.env, CLAUDEWATCH_HOME: HOME, CLAUDEWATCH_PORT: '18787', CLAUDEWATCH_NO_MDNS: '1', CLAUDEWATCH_LANG: 'en',
   CLAUDEWATCH_SETTINGS: path.join(HOME, 'settings.json'), CLAUDEWATCH_NOTIFY_DELAY: '500', CLAUDE_CODE_ENTRYPOINT: 'cli', CLAUDE_PROJECT_DIR: '' };
+env.CODEX_HOME = path.join(HOME, 'codex'); // never the real one
+env.CLAUDEWATCH_CODEX = path.join(HOME, 'codex.mjs'); // stands in for Codex
+env.CLAUDEWATCH_IDLE = path.join(HOME, 'idle.sh'); // stands in for the mouse and keyboard
+env.CLAUDEWATCH_FAILED = '300';
+fs.mkdirSync(path.join(HOME, 'codex'));
+fs.mkdirSync(path.join(HOME, 'project'));
+env.OPENAI_API_KEY = env.CODEX_API_KEY = 'test-only';
+env.CLAUDEWATCH_SCAN_MS = '100';
+env.PATH = HOME + path.delimiter + env.PATH;
+const inventory = path.join(HOME, 'open-files');
+fs.writeFileSync(inventory, '');
+fs.writeFileSync(path.join(HOME, 'lsof'), `#!/bin/sh\ncat "${inventory}"\n`, { mode: 0o755 });
+fs.writeFileSync(env.CLAUDEWATCH_IDLE, `#!/bin/sh\ncat "${HOME}/idle"\n`, { mode: 0o755 });
+fs.copyFileSync(path.join(BR, 'test/fake/codex.mjs'), env.CLAUDEWATCH_CODEX);
+fs.chmodSync(env.CLAUDEWATCH_CODEX, 0o755);
 env.CLAUDEWATCH_ASK = path.join(HOME, 'ask.sh'); // stands in for the dialog on the screen
 fs.writeFileSync(env.CLAUDEWATCH_ASK, `#!/bin/sh\nprintf '%s' "$1" > "${HOME}/asked"\ncat "${HOME}/reply"\n`, { mode: 0o755 });
 const SID = 'aaaaaaaa-1';
@@ -27,8 +44,8 @@ const api = (method, p, body, tok = token, lang = '') => new Promise((ok, bad) =
   });
   r.on('error', bad); r.end(body && JSON.stringify(body));
 });
-function hook(mode, input) {
-  const c = spawn(path.join(BR, 'hook.sh'), [mode], { env });
+function hook(mode, input, agent) {
+  const c = spawn(path.join(BR, 'hook.sh'), agent ? [mode, agent] : [mode], { env });
   let out = '', err = '';
   c.stdout.on('data', (d) => (out += d)); c.stderr.on('data', (d) => (err += d));
   c.stdin.end(JSON.stringify({ session_id: SID, cwd: '/x/demo', ...input }));
@@ -235,9 +252,12 @@ test('new session refuses folders that are not trusted', async () => {
 
 test('settings: other hooks survive install and uninstall', () => {
   const other = { Stop: [{ hooks: [{ type: 'command', command: 'altro' }] }], PreCompact: [{ matcher: 'auto', hooks: [{ type: 'command', command: 'b' }] }] };
-  const merged = { ...other };
-  for (const [k, v] of Object.entries(hooksConfig('/s.sh'))) merged[k] = [...(merged[k] || []), ...v];
-  assert.deepEqual(withoutOurs(merged, '/s.sh'), other);
+  for (const id of Object.keys(AGENTS)) {
+    const merged = withOurs(id, other, "/it's here/s.sh");
+    assert.deepEqual(merged.Stop[0], other.Stop[0], 'ours go last: Codex ties the trust of the others to their position');
+    assert.deepEqual(withOurs(id, merged, "/it's here/s.sh"), merged, 'twice is the same as once');
+    assert.deepEqual(withoutOurs(merged, "/it's here/s.sh"), other);
+  }
 });
 
 test('the watch gets its own language, the computer keeps the system one', async () => {
@@ -267,7 +287,7 @@ test('both languages have the same texts, and the code uses only those', () => {
   const { en, it } = LANGUAGES;
   assert.deepEqual(Object.keys(en).sort(), Object.keys(it).sort());
   for (const k of Object.keys(en)) assert.equal(typeof en[k] === 'function' && en[k].length, typeof it[k] === 'function' && it[k].length, k);
-  for (const f of ['server.mjs', 'cli.mjs']) {
+  for (const f of ['server.mjs', 'cli.mjs', 'agents.mjs']) {
     for (const [, k] of fs.readFileSync(path.join(BR, f), 'utf8').matchAll(/\b(?:msg|local)\('(\w+)'/g)) assert.ok(k in en, `${f}: ${k}`);
   }
 });
@@ -282,6 +302,162 @@ test('install copies every file the bridge needs', () => {
     run('stop');
     execFileSync(process.execPath, [path.join(home, 'app/cli.mjs'), 'start'], { env: e }); // from the copy, as the hooks do
   } finally { run('stop'); }
+});
+
+// ---------- Codex ----------
+const CX = 'cccccccc-9';
+const codex = (event, more) => hook('event', { session_id: CX, hook_event_name: event, ...more }, 'codex');
+const codexAsk = (command, more) => hook('decide', { session_id: CX, hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command, description: 'why' }, ...more }, 'codex');
+const setIdle = (s) => fs.writeFileSync(path.join(HOME, 'idle'), String(s));
+const codexSession = async () => (await state()).sessions.find((s) => s.id === CX);
+const hooksFile = () => JSON.parse(fs.readFileSync(path.join(HOME, 'codex/hooks.json'), 'utf8'));
+const agentNow = async (id) => (await api('GET', '/agents')).body.agents.find((a) => a.id === id).state;
+
+test('Codex: connected from the watch, then approved on the computer', async () => {
+  const theirs = { Stop: [{ hooks: [{ type: 'command', command: 'altro' }] }] };
+  fs.writeFileSync(path.join(HOME, 'codex/hooks.json'), JSON.stringify({ description: 'mine', hooks: theirs }));
+  assert.equal(await agentNow('codex'), 'off');
+  assert.equal((await api('POST', '/agents', { id: 'constructor', on: true })).code, 400);
+  const on = await api('POST', '/agents', { id: 'codex', on: true });
+  assert.equal(on.body.agents.find((a) => a.id === 'codex').state, 'review');
+  assert.equal(hooksFile().Stop, undefined);
+  assert.equal(hooksFile().description, 'mine');
+  assert.equal(hooksFile().hooks.Stop.length, 2);
+  assert.equal((await api('POST', '/new', { agent: 'codex', path: path.join(HOME, 'project'), text: 'x' })).code, 409, 'its hooks are not approved yet');
+  fs.writeFileSync(path.join(HOME, 'trusted'), '');
+  assert.equal(await agentNow('codex'), 'on');
+  assert.deepEqual((await state()).agents, ['Codex']);
+});
+
+test('Codex: waits for the watch only while nobody is at the computer', async () => {
+  setIdle(999);
+  await codex('SessionStart', { cwd: '/x/demo', source: 'startup' });
+  const p = codexAsk('touch a');
+  const r = await oneRequest();
+  assert.equal(r.agent, 'Codex');
+  assert.equal(r.summary, 'why');
+  assert.equal(r.detail, 'touch a');
+  assert.equal(r.risky, true);
+  await api('POST', '/answer', { id: r.id, behavior: 'allow', confirmed: true });
+  assert.deepEqual(JSON.parse((await p).out).hookSpecificOutput.decision, { behavior: 'allow' }, 'Codex refuses any other field');
+  const q = codexAsk('touch b');
+  await oneRequest();
+  setIdle(0);
+  assert.equal((await q).out, '', 'back to the prompt on the computer');
+  assert.equal((await state()).requests.length, 0);
+  setIdle(999);
+});
+
+test('Codex: a patch inside the project needs one step, elsewhere two', async () => {
+  const patch = (...lines) => `*** Begin Patch\n${lines.join('\n')}\n*** End Patch`;
+  const cwd = path.join(os.homedir(), 'cw-none'); // outside the temp folder; nothing is written
+  for (const [command, risky, summary] of [
+    [patch('*** Update File: src/a.js', '-a', '+b', '*** Add File: b.js', '+x'), false, 'Change a.js, b.js'],
+    [patch('*** Update File: src/a.js', '*** Move to: ../a.js'), true, 'Change a.js'],
+    [patch('*** Delete File: a.js'), true, 'Change a.js'],
+    ['something else', true, 'Change '],
+  ]) {
+    const p = hook('decide', { session_id: 'eeeeeeee-9', cwd, hook_event_name: 'PermissionRequest', tool_name: 'apply_patch', tool_input: { command } }, 'codex');
+    const r = await oneRequest();
+    assert.deepEqual([r.risky, r.summary], [risky, summary]);
+    await api('POST', '/answer', { id: r.id, behavior: 'deny', message: 'no' });
+    assert.deepEqual(Object.keys(JSON.parse((await p).out).hookSpecificOutput.decision), ['behavior', 'message']);
+  }
+  await hook('event', { session_id: 'eeeeeeee-9', hook_event_name: 'SessionEnd' }, 'codex');
+});
+
+test('Codex: even older watches cannot start a turn or queue a message', async () => {
+  await codex('Stop', { last_assistant_message: 'ok' });
+  assert.equal((await codexSession()).reachable, false);
+  assert.deepEqual((await api('GET', '/projects?agent=codex')).body.projects, []);
+  assert.equal((await api('POST', '/new', { agent: 'codex', path: path.join(HOME, 'project'), text: 'ask me' })).code, 409);
+  assert.equal((await api('POST', '/prompt', { sessionId: CX, text: 'hello' })).code, 409);
+  assert.equal((await codexSession()).queued, 0);
+  const calls = fs.readFileSync(path.join(HOME, 'calls'), 'utf8').trim().split('\n');
+  assert.ok(calls.every((m) => ['app-server', 'initialize', 'initialized', 'hooks/list'].includes(m)));
+});
+
+test('Codex: stop refuses every action until the turn ends', async () => {
+  const tool = { tool_name: 'Bash', tool_input: { command: 'x' } };
+  await codex('UserPromptSubmit', { prompt: 'go' });
+  assert.equal((await codex('PreToolUse', tool)).out, '');
+  await api('POST', '/stop', { sessionId: CX });
+  for (let i = 0; i < 2; i++) assert.equal(JSON.parse((await codex('PreToolUse', tool)).out).hookSpecificOutput.permissionDecision, 'deny');
+  await codex('Stop', { last_assistant_message: 'ok, I stop' });
+  assert.equal((await codexSession()).last, 'Stopped from the watch.');
+  await codex('UserPromptSubmit', { prompt: 'again' });
+  assert.equal((await codex('PreToolUse', tool)).out, '');
+});
+
+test('Codex: a model error ends the turn only if it does not recover', async () => {
+  const failed = { status: 'failed', error: '{"error":{"message":"usage limit"}}' };
+  await codex('PostModelRequest', failed);
+  await codex('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'x' } });
+  await sleep(450);
+  assert.equal((await codexSession()).status, 'busy');
+  await codex('PostModelRequest', failed);
+  const s = (await until((x) => x.sessions.find((y) => y.id === CX).status === 'idle')).sessions.find((y) => y.id === CX);
+  assert.equal(s.last, 'Error: usage limit');
+});
+
+test('Codex: /clear takes away the conversation it leaves, not those in other windows', async () => {
+  const at = (session_id, cwd, source) => hook('event', { session_id, cwd, source, hook_event_name: 'SessionStart' }, 'codex');
+  await at('w1', '/x/one', 'startup'); await at('w2', '/x/two', 'startup'); await at('w3', '/x/one', 'clear');
+  const ids = (await state()).sessions.map((s) => s.id);
+  assert.deepEqual(['w1', 'w2', 'w3'].map((id) => ids.includes(id)), [false, true, true]);
+  for (const id of ['w2', 'w3']) await hook('event', { session_id: id, hook_event_name: 'SessionEnd' }, 'codex');
+});
+
+const live = '01a22222-3333-7444-8555-666666666666';
+const other = '01a33333-3333-7444-8555-666666666666';
+const lock = (id) => `n${env.CODEX_HOME}/thread-writer-locks/${id}.lock`;
+
+test('Codex: read only open files under CODEX_HOME, including paginated rollouts', () => {
+  const file = `sessions/2026/12/28/rollout-2026-12-28T14-18-44-${live}_${other}.jsonl`;
+  const files = ['p22', 'n/another/' + file, 'n' + env.CODEX_HOME + '/' + file, 'p33', lock(other)];
+  assert.deepEqual([...openThreads(files.join('\n'), env.CODEX_HOME)], [[live, 22], [other, 33]]);
+});
+
+test('Codex: on restart discover live sessions, merge hooks and remove closed sessions', async () => {
+  const db = new DatabaseSync(path.join(env.CODEX_HOME, 'state_5.sqlite'));
+  db.exec('CREATE TABLE threads(id TEXT, cwd TEXT, name TEXT, title TEXT, updated_at INTEGER, archived INTEGER, agent_role TEXT, source TEXT)');
+  const add = db.prepare("INSERT INTO threads VALUES(?, '/x/demo', ?, 'first message', 100, 0, NULL, 'vscode')");
+  add.run(live, 'My task');
+  add.run(other, 'Closed');
+  db.close();
+  const turns = new DatabaseSync(path.join(env.CODEX_HOME, 'thread_history_1.sqlite'));
+  turns.exec('CREATE TABLE thread_turns(thread_id TEXT, status TEXT, turn_id TEXT, rollout_ordinal INTEGER)');
+  turns.prepare("INSERT INTO thread_turns VALUES(?, 'inProgress', 'turn', 1)").run(live);
+  turns.close();
+  fs.writeFileSync(inventory, ['p' + process.pid, lock(live)].join('\n'));
+  cli('stop'); cli('start');
+  const current = (x) => x.sessions.find((s) => s.id === live);
+  const x = await until(current);
+  assert.equal(x.sessions.length, 1);
+  assert.deepEqual([current(x).project, current(x).title, current(x).status, current(x).canStop], ['demo', 'My task', 'busy', false]);
+  assert.equal((await api('POST', '/stop', { sessionId: live })).code, 409);
+  await codex('UserPromptSubmit', { session_id: live, prompt: 'new title', turn_id: 'main' });
+  await codex('PostModelRequest', { session_id: live, agent_id: 'child', status: 'failed' });
+  await sleep(450);
+  assert.equal(current(await state()).status, 'busy');
+  await codex('Stop', { session_id: live, last_assistant_message: 'done' });
+  await sleep(220);
+  const after = await state();
+  assert.equal(after.sessions.length, 1);
+  assert.deepEqual([current(after).title, current(after).status, current(after).last], ['new title', 'idle', 'done']);
+  fs.writeFileSync(inventory, '');
+  await until((x) => !current(x));
+  fs.writeFileSync(inventory, ['p' + process.pid, lock(live)].join('\n'));
+  await until(current);
+});
+
+test('Codex: once disconnected its sessions go away, and stay away', async () => {
+  await api('POST', '/agents', { id: 'codex', on: false });
+  assert.deepEqual(Object.keys(hooksFile().hooks), ['Stop']);
+  await codex('UserPromptSubmit', { prompt: 'still open' });
+  await sleep(250);
+  assert.ok((await state()).sessions.every((s) => s.agent !== 'Codex'));
+  assert.equal(await agentNow('codex'), 'off');
 });
 
 test('without a bridge the hooks stay silent', async () => {

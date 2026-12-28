@@ -1,0 +1,12 @@
+.DS_Store
+
+# Android build
+.gradle/
+.kotlin/
+build/
+local.properties
+*.jks
+*.keystore
+
+# Published in GitHub Releases, not in the repository
+*.apk

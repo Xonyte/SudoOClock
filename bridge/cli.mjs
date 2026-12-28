@@ -6,17 +6,17 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { AGENTS, SCRIPT, connect, isConnected, isOff, listAgents, removeHooks } from './agents.mjs';
+import { AGENTS, OLD, SCRIPT, connect, isConnected, isOff, keepOldChoices, listAgents, removeHooks, wasConnected } from './agents.mjs';
 import { local } from './text.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const DIR = process.env.CLAUDEWATCH_HOME || path.join(os.homedir(), '.claudewatch');
+const DIR = process.env.SUDOCLOCK_HOME || path.join(os.homedir(), '.sudoclock');
 const APP = path.join(DIR, 'app');
 const SOCK = path.join(DIR, 'hook.sock');
 const OFF = path.join(DIR, 'off');
 
-const call = (p, timeout = 3000) => new Promise((ok, bad) => {
-  const r = http.request({ socketPath: SOCK, path: p, method: 'POST', timeout }, (res) => {
+const call = (p, timeout = 3000, socketPath = SOCK) => new Promise((ok, bad) => {
+  const r = http.request({ socketPath, path: p, method: 'POST', timeout }, (res) => {
     let d = ''; res.on('data', (c) => (d += c)); res.on('end', () => ok(d));
   });
   r.on('error', bad); r.on('timeout', () => r.destroy(new Error('timeout'))); r.end();
@@ -45,6 +45,17 @@ async function halt() {
   await sleep(200);
 }
 
+/** The copy installed under the old name would keep the port, and sessions already open would start it again. */
+async function retireOld() {
+  if (!OLD || !fs.existsSync(path.join(OLD, 'app'))) return false;
+  fs.writeFileSync(path.join(OLD, 'off'), '');
+  const sock = path.join(OLD, 'hook.sock');
+  await call('/ctl/stop', 3000, sock).catch(() => {});
+  for (let i = 0; i < 20 && fs.existsSync(sock); i++) await sleep(100);
+  await sleep(200);
+  return true;
+}
+
 const quiet = process.argv.includes('--quiet');
 const say = (...a) => quiet || console.log(...a);
 const failStart = () => { console.error(local('startFailed', path.join(DIR, 'bridge.log'))); process.exitCode = 1; };
@@ -63,19 +74,22 @@ const commands = {
   async install() {
     fs.mkdirSync(APP, { recursive: true, mode: 0o700 });
     await halt();
+    const old = await retireOld();
+    if (old) keepOldChoices();
     if (path.resolve(HERE) !== path.resolve(APP)) {
       for (const f of ['cli.mjs', 'server.mjs', 'agents.mjs', 'codex.mjs', 'text.mjs', 'hook.sh']) fs.copyFileSync(path.join(HERE, f), path.join(APP, f));
     }
     fs.chmodSync(SCRIPT, 0o755);
     // Claude Code from the start, unless it was disconnected; the others once they have been connected.
     for (const id of Object.keys(AGENTS)) {
-      if (!(id === 'claude' ? !isOff(id) : isConnected(id))) continue;
+      if (!(id === 'claude' ? !isOff(id) : isConnected(id) || (!isOff(id) && wasConnected(id)))) continue;
       const backup = connect(id);
       if (backup) say(local('hooksAdded', AGENTS[id].file, backup));
     }
     fs.rmSync(OFF, { force: true });
     if (!(await start())) return failStart();
     say(local('installed'));
+    if (old) say(local('renamed', OLD));
   },
   async uninstall() {
     for (const id of Object.keys(AGENTS)) {

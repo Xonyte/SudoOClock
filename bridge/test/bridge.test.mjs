@@ -14,26 +14,27 @@ import { openThreads } from '../codex.mjs';
 import { LANGUAGES } from '../text.mjs';
 
 const BR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cw-')));
-const env = { ...process.env, CLAUDEWATCH_HOME: HOME, CLAUDEWATCH_PORT: '18787', CLAUDEWATCH_NO_MDNS: '1', CLAUDEWATCH_LANG: 'en',
-  CLAUDEWATCH_SETTINGS: path.join(HOME, 'settings.json'), CLAUDEWATCH_NOTIFY_DELAY: '500', CLAUDE_CODE_ENTRYPOINT: 'cli', CLAUDE_PROJECT_DIR: '' };
+const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sudoclock-')));
+const env = { ...process.env, SUDOCLOCK_HOME: HOME, SUDOCLOCK_PORT: '18787', SUDOCLOCK_NO_MDNS: '1', SUDOCLOCK_LANG: 'en',
+  SUDOCLOCK_SETTINGS: path.join(HOME, 'settings.json'), SUDOCLOCK_NOTIFY_DELAY: '500', CLAUDE_CODE_ENTRYPOINT: 'cli', CLAUDE_PROJECT_DIR: '' };
 env.CODEX_HOME = path.join(HOME, 'codex'); // never the real one
-env.CLAUDEWATCH_CODEX = path.join(HOME, 'codex.mjs'); // stands in for Codex
-env.CLAUDEWATCH_IDLE = path.join(HOME, 'idle.sh'); // stands in for the mouse and keyboard
-env.CLAUDEWATCH_FAILED = '300';
+env.SUDOCLOCK_CODEX = path.join(HOME, 'codex.mjs'); // stands in for Codex
+env.SUDOCLOCK_IDLE = path.join(HOME, 'idle.sh'); // stands in for the mouse and keyboard
+env.SUDOCLOCK_FAILED = '300';
+env.SUDOCLOCK_SETTLE = '300';
 fs.mkdirSync(path.join(HOME, 'codex'));
 fs.mkdirSync(path.join(HOME, 'project'));
 env.OPENAI_API_KEY = env.CODEX_API_KEY = 'test-only';
-env.CLAUDEWATCH_SCAN_MS = '100';
+env.SUDOCLOCK_SCAN_MS = '100';
 env.PATH = HOME + path.delimiter + env.PATH;
 const inventory = path.join(HOME, 'open-files');
 fs.writeFileSync(inventory, '');
 fs.writeFileSync(path.join(HOME, 'lsof'), `#!/bin/sh\ncat "${inventory}"\n`, { mode: 0o755 });
-fs.writeFileSync(env.CLAUDEWATCH_IDLE, `#!/bin/sh\ncat "${HOME}/idle"\n`, { mode: 0o755 });
-fs.copyFileSync(path.join(BR, 'test/fake/codex.mjs'), env.CLAUDEWATCH_CODEX);
-fs.chmodSync(env.CLAUDEWATCH_CODEX, 0o755);
-env.CLAUDEWATCH_ASK = path.join(HOME, 'ask.sh'); // stands in for the dialog on the screen
-fs.writeFileSync(env.CLAUDEWATCH_ASK, `#!/bin/sh\nprintf '%s' "$1" > "${HOME}/asked"\ncat "${HOME}/reply"\n`, { mode: 0o755 });
+fs.writeFileSync(env.SUDOCLOCK_IDLE, `#!/bin/sh\ncat "${HOME}/idle"\n`, { mode: 0o755 });
+fs.copyFileSync(path.join(BR, 'test/fake/codex.mjs'), env.SUDOCLOCK_CODEX);
+fs.chmodSync(env.SUDOCLOCK_CODEX, 0o755);
+env.SUDOCLOCK_ASK = path.join(HOME, 'ask.sh'); // stands in for the dialog on the screen
+fs.writeFileSync(env.SUDOCLOCK_ASK, `#!/bin/sh\nprintf '%s' "$1" > "${HOME}/asked"\ncat "${HOME}/reply"\n`, { mode: 0o755 });
 const SID = 'aaaaaaaa-1';
 let token;
 
@@ -129,7 +130,7 @@ test('"always" returns only the suggested rule', async () => {
 });
 
 test('only reads and plain edits inside the project skip the second step', async () => {
-  const root = fs.mkdtempSync(path.join(os.homedir(), '.cw-test-'));
+  const root = fs.mkdtempSync(path.join(os.homedir(), '.sudoclock-test-'));
   const cwd = path.join(root, 'proj');
   fs.mkdirSync(cwd);
   fs.symlinkSync('/etc', path.join(cwd, 'link'));
@@ -294,13 +295,142 @@ test('both languages have the same texts, and the code uses only those', () => {
 
 test('install copies every file the bridge needs', () => {
   const home = path.join(HOME, 'installed');
-  const e = { ...env, CLAUDEWATCH_HOME: home, CLAUDEWATCH_PORT: '18788', CLAUDEWATCH_SETTINGS: path.join(home, 'settings.json') };
+  const e = { ...env, SUDOCLOCK_HOME: home, SUDOCLOCK_PORT: '18788', SUDOCLOCK_SETTINGS: path.join(home, 'settings.json') };
   const run = (cmd) => execFileSync(process.execPath, [path.join(BR, 'cli.mjs'), cmd], { env: e, encoding: 'utf8' });
   try {
     assert.match(run('install'), /Bridge running/);
     assert.match(execFileSync(process.execPath, [path.join(home, 'app/cli.mjs'), 'status'], { env: e, encoding: 'utf8' }), /port 18788/);
     run('stop');
     execFileSync(process.execPath, [path.join(home, 'app/cli.mjs'), 'start'], { env: e }); // from the copy, as the hooks do
+  } finally { run('stop'); }
+});
+
+test('subagents: the session is done only when they are, and each request says who asks', async () => {
+  const id = 'ffffffff-1', sub = { agent_id: 'a1', agent_type: 'Explore' };
+  const ev = (hook_event_name, more) => hook('event', { session_id: id, hook_event_name, ...more });
+  const now = async () => (await state()).sessions.find((s) => s.id === id);
+  const done = async () => (await state()).events.filter((e) => e.sessionId === id && e.type === 'done').length;
+  const bash = (command, more) => ({ tool_name: 'Bash', tool_input: { command }, ...more });
+  const paused = { last_assistant_message: 'waiting for it', background_tasks: [{ id: 'a1', type: 'subagent', status: 'running', agent_type: 'Explore' }, { id: 'b', type: 'shell', status: 'running' }] };
+  await ev('UserPromptSubmit', { prompt: 'go' });
+  await ev('SubagentStart', sub);
+  await ev('PreToolUse', bash('grep x', sub));
+  assert.equal((await now()).activity, 'Explore: grep x');
+  await ev('Stop', paused);
+  assert.deepEqual([(await now()).status, (await now()).activity, (await now()).last], ['busy', '1 subagent at work', 'waiting for it']);
+
+  const p = ask('Bash', { command: 'rm y' }, { session_id: id, ...sub });
+  let r = await oneRequest();
+  assert.equal(r.summary, 'Explore: rm y');
+  await ev('UserPromptSubmit', { prompt: 'meanwhile' });
+  await ev('PostToolUse', bash('rm y', { agent_id: 'a2', agent_type: 'Plan' }));
+  await ev('Stop', paused);
+  assert.equal((await state()).requests.length, 1, 'its request outlives the turns of the parent');
+  await ev('PostToolUse', bash('rm y', sub));
+  assert.equal((await p).out, '');
+
+  const q = ask('Bash', { command: 'rm z' }, { session_id: id, ...sub });
+  await oneRequest();
+  await ev('SubagentStop', sub);
+  assert.equal((await q).out, '', 'it goes away with who asked');
+  assert.equal((await now()).status, 'busy', 'the parent is about to pick it up');
+  await ev('PostToolUse', bash('late', sub));
+  await ev('PreToolUse', bash('late', sub));
+  await ev('UserPromptSubmit', { prompt: '<task-notification>\n<task-id>a1</task-id>' });
+  assert.equal((await now()).title, 'meanwhile');
+  await sleep(400);
+  assert.equal((await now()).status, 'busy', 'the timer is off');
+  await ev('Stop', { last_assistant_message: 'all done', background_tasks: [] });
+  assert.deepEqual([(await now()).status, (await now()).last], ['idle', 'all done']);
+  await ev('SubagentStart', { agent_id: 'helper', agent_type: '' });
+  assert.equal((await now()).status, 'idle', 'its own helpers do not count');
+  await ev('SubagentStop', { agent_id: 'helper', agent_type: '' });
+
+  await ev('SubagentStart', sub); // resumed; this time nobody picks up the result
+  await ev('Stop', paused);
+  await ev('SubagentStop', sub);
+  assert.equal((await now()).status, 'busy');
+  await until((s) => s.sessions.find((x) => x.id === id).status === 'idle');
+
+  assert.equal(await done(), 0, 'short turns stay silent');
+  const waiting = hook('wait', { session_id: id, hook_event_name: 'Stop' });
+  await until((s) => s.sessions.find((x) => x.id === id).reachable);
+  await api('POST', '/prompt', { sessionId: id, text: 'from the watch' });
+  await waiting;
+  await ev('SubagentStart', sub);
+  await ev('Stop', paused);
+  assert.equal(await done(), 0, 'no alert while a subagent works');
+  await ev('SubagentStop', sub);
+  await ev('UserPromptSubmit', { prompt: '<task-notification>' });
+  await ev('Stop', { last_assistant_message: 'ok', background_tasks: [] });
+  assert.equal(await done(), 1, 'one alert, at the real end');
+
+  await ev('SubagentStart', sub);
+  await ev('Interrupt', {});
+  assert.equal((await now()).status, 'idle', 'an interruption takes the subagents along');
+  await ev('SessionEnd', {});
+});
+
+test('stop reaches the subagents left at work', async () => {
+  const id = 'ffffffff-2', sub = { agent_id: 'a1', agent_type: 'Explore' };
+  const ev = (hook_event_name, more) => hook('event', { session_id: id, hook_event_name, ...more });
+  const now = async () => (await state()).sessions.find((s) => s.id === id);
+  const tool = { tool_name: 'Bash', tool_input: { command: 'x' } };
+  await ev('UserPromptSubmit', { prompt: 'go' });
+  await ev('SubagentStart', sub);
+  await ev('Stop', { background_tasks: [{ id: 'a1', type: 'subagent', agent_type: 'Explore' }] });
+  await api('POST', '/stop', { sessionId: id });
+  assert.equal((await now()).stopping, true);
+  assert.equal(JSON.parse((await ev('PreToolUse', { ...tool, ...sub })).out).continue, false);
+  await ev('SubagentStop', sub);
+  await ev('UserPromptSubmit', { prompt: '<task-notification>' });
+  assert.equal(JSON.parse((await ev('PreToolUse', tool)).out).continue, false, 'the parent does not carry on either');
+  assert.deepEqual([(await now()).status, (await now()).stopping], ['idle', false]);
+  await ev('UserPromptSubmit', { prompt: 'again' });
+  assert.equal((await ev('PreToolUse', tool)).out, '');
+  await ev('SessionEnd', {});
+});
+
+test('compaction: shown while it lasts, then back to what it was', async () => {
+  const id = 'ffffffff-3';
+  const ev = (hook_event_name, more) => hook('event', { session_id: id, hook_event_name, ...more });
+  const now = async () => { const s = (await state()).sessions.find((x) => x.id === id); return [s.status, s.activity]; };
+  await ev('SessionStart', { source: 'startup' });
+  await ev('PreCompact', { trigger: 'manual' });
+  assert.deepEqual(await now(), ['busy', 'Compacting the conversation…']);
+  await ev('SessionStart', { source: 'compact' });
+  assert.equal((await now())[0], 'idle');
+  await ev('UserPromptSubmit', { prompt: 'go' });
+  await ev('PreCompact', { trigger: 'auto' });
+  assert.deepEqual(await now(), ['busy', 'Compacting the conversation…']);
+  await ev('PostCompact', { trigger: 'auto' });
+  assert.deepEqual(await now(), ['busy', 'Thinking…']);
+  await ev('SessionEnd', {});
+});
+
+test('install takes over from the copy with the old name', () => {
+  const home = path.join(HOME, 'renamed'), old = path.join(HOME, "o'ld"), codexHome = path.join(HOME, 'codex-old');
+  const oldScript = path.join(old, 'app/hook.sh'), script = path.join(home, 'app/hook.sh');
+  fs.mkdirSync(path.join(old, 'app'), { recursive: true }); fs.mkdirSync(home); fs.mkdirSync(codexHome);
+  const file = path.join(home, 'settings.json'), theirs = [{ hooks: [{ type: 'command', command: 'altro' }] }];
+  const e = { ...env, SUDOCLOCK_HOME: home, SUDOCLOCK_OLD: old, SUDOCLOCK_PORT: '18789', SUDOCLOCK_SETTINGS: file, CODEX_HOME: codexHome };
+  const before = (id) => { // as 1.6 left them, with someone else's hook after ours
+    const h = AGENTS[id].hooks(oldScript);
+    for (const ev of ['SubagentStart', 'SubagentStop', 'PreCompact', 'PostCompact']) delete h[ev];
+    return { hooks: { ...h, Stop: [...h.Stop, ...theirs] } };
+  };
+  fs.writeFileSync(file, JSON.stringify(before('claude')));
+  fs.writeFileSync(path.join(codexHome, 'hooks.json'), JSON.stringify(before('codex')));
+  const run = (cmd) => execFileSync(process.execPath, [path.join(BR, 'cli.mjs'), cmd], { env: e, encoding: 'utf8' });
+  try {
+    assert.match(run('install'), /new name/);
+    for (const [id, f] of [['claude', file], ['codex', path.join(codexHome, 'hooks.json')]]) {
+      const want = AGENTS[id].hooks(script);
+      assert.deepEqual(JSON.parse(fs.readFileSync(f, 'utf8')).hooks, { ...want, Stop: [...want.Stop, ...theirs] }, `${id}: same places, new path`);
+    }
+    assert.ok(fs.existsSync(path.join(old, 'off')), 'the old bridge does not come back');
+    run('uninstall');
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).hooks, { Stop: theirs });
   } finally { run('stop'); }
 });
 
@@ -350,7 +480,7 @@ test('Codex: waits for the watch only while nobody is at the computer', async ()
 
 test('Codex: a patch inside the project needs one step, elsewhere two', async () => {
   const patch = (...lines) => `*** Begin Patch\n${lines.join('\n')}\n*** End Patch`;
-  const cwd = path.join(os.homedir(), 'cw-none'); // outside the temp folder; nothing is written
+  const cwd = path.join(os.homedir(), 'sudoclock-none'); // outside the temp folder; nothing is written
   for (const [command, risky, summary] of [
     [patch('*** Update File: src/a.js', '-a', '+b', '*** Add File: b.js', '+x'), false, 'Change a.js, b.js'],
     [patch('*** Update File: src/a.js', '*** Move to: ../a.js'), true, 'Change a.js'],
@@ -461,7 +591,7 @@ test('Codex: once disconnected its sessions go away, and stay away', async () =>
 });
 
 test('without a bridge the hooks stay silent', async () => {
-  const c = spawn(path.join(BR, 'hook.sh'), ['decide'], { env: { ...env, CLAUDEWATCH_HOME: '/nonexistent' } });
+  const c = spawn(path.join(BR, 'hook.sh'), ['decide'], { env: { ...env, SUDOCLOCK_HOME: '/nonexistent' } });
   let out = ''; c.stdout.on('data', (d) => (out += d)); c.stderr.on('data', (d) => (out += d));
   c.stdin.end('{}');
   assert.equal(await new Promise((r) => c.on('close', r)), 0);

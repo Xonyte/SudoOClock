@@ -1,4 +1,4 @@
-package local.claudewatch
+package local.sudoclock
 
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -12,7 +12,7 @@ import javax.crypto.spec.GCMParameterSpec
 /** Encrypts the pairing token with a key that never leaves the watch's Android Keystore. */
 object Vault {
     private const val STORE = "AndroidKeyStore"
-    private const val ALIAS = "claudewatch-token"
+    private const val ALIAS = "sudoclock-token"
     private const val IV_BYTES = 12
 
     private fun key(): SecretKey {

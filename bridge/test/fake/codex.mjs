@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 
-const home = process.env.CLAUDEWATCH_HOME;
+const home = process.env.SUDOCLOCK_HOME;
 const record = (line) => fs.appendFileSync(path.join(home, 'calls'), line + '\n');
 record(process.argv.slice(2).join(' '));
 if (process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY) record('unexpected API key');

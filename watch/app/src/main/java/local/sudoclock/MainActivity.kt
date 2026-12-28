@@ -1,4 +1,4 @@
-package local.claudewatch
+package local.sudoclock
 
 import android.Manifest
 import android.app.RemoteInput

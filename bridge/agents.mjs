@@ -3,12 +3,16 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { CODEX, listHooks } from './codex.mjs';
 
 const HOME = os.homedir();
-const DIR = process.env.CLAUDEWATCH_HOME || path.join(HOME, '.claudewatch');
+const DIR = process.env.SUDOCLOCK_HOME || path.join(HOME, '.sudoclock');
 export const SCRIPT = path.join(DIR, 'app', 'hook.sh');
 const OFF = path.join(DIR, 'agents-off.json'); // disconnected on purpose: sessions already open still run our hooks
+// Until 1.6 the app had another name. Installing takes over from that copy; nothing else uses it.
+export const OLD = process.env.SUDOCLOCK_OLD || (process.env.SUDOCLOCK_HOME ? '' : path.join(HOME, '.claudewatch'));
+const OLD_SCRIPT = OLD && path.join(OLD, 'app', 'hook.sh');
 
 function claudeHooks(script) {
   const h = (mode, extra = {}) => ({ type: 'command', command: script, args: [mode], timeout: 5, ...extra });
@@ -21,6 +25,10 @@ function claudeHooks(script) {
     PreToolUse: group(event),
     PostToolUse: group(event),
     PostToolUseFailure: group(event),
+    SubagentStart: group(event),
+    SubagentStop: group(event),
+    PreCompact: group(event),
+    PostCompact: group(event),
     PermissionRequest: group(h('decide', { timeout: 3600 })),
     Stop: group(event, wait),
     StopFailure: group(event),
@@ -30,13 +38,18 @@ function claudeHooks(script) {
 }
 
 // Codex trusts each hook by its exact definition: any change here makes its user review them again.
+const quote = (script) => `'${script.replaceAll("'", "'\\''")}'`;
 function codexHooks(script) {
-  const h = (mode, extra = {}) => [{ hooks: [{ type: 'command', command: `'${script.replaceAll("'", "'\\''")}' ${mode} codex`, timeout: 5, ...extra }] }];
+  const h = (mode, extra = {}) => [{ hooks: [{ type: 'command', command: `${quote(script)} ${mode} codex`, timeout: 5, ...extra }] }];
   return {
     SessionStart: h('start', { timeout: 15 }),
     UserPromptSubmit: h('event'),
     PreToolUse: h('event'),
     PostToolUse: h('event'),
+    SubagentStart: h('event'),
+    SubagentStop: h('event'),
+    PreCompact: h('event'),
+    PostCompact: h('event'),
     PermissionRequest: h('decide', { timeout: 3600, statusMessage: "Sudo O'Clock: answer on the watch, or move the mouse to answer here" }),
     PostModelRequest: h('event'),
     Stop: h('event'),
@@ -46,9 +59,9 @@ function codexHooks(script) {
 }
 
 export const AGENTS = {
-  claude: { name: 'Claude Code', bin: 'claude', env: 'CLAUDEWATCH_CLAUDE', hooks: claudeHooks,
-    file: process.env.CLAUDEWATCH_SETTINGS || path.join(HOME, '.claude/settings.json') },
-  codex: { name: 'Codex', bin: 'codex', env: 'CLAUDEWATCH_CODEX', hooks: codexHooks, file: path.join(CODEX, 'hooks.json') },
+  claude: { name: 'Claude Code', bin: 'claude', env: 'SUDOCLOCK_CLAUDE', hooks: claudeHooks,
+    file: process.env.SUDOCLOCK_SETTINGS || path.join(HOME, '.claude/settings.json') },
+  codex: { name: 'Codex', bin: 'codex', env: 'SUDOCLOCK_CODEX', hooks: codexHooks, file: path.join(CODEX, 'hooks.json') },
 };
 
 /** Hooks often run with a short PATH: look in the usual places too. */
@@ -59,21 +72,32 @@ export function findAgent(id) {
   return dirs.filter(Boolean).map((d) => path.join(d, bin)).find((f) => { try { fs.accessSync(f, fs.constants.X_OK); return true; } catch { return false; } }) || null;
 }
 
-const ours = (x, script) => x.command === script || !!x.command?.startsWith(`'${script.replaceAll("'", "'\\''")}' `);
+const runs = (x, script) => !!script && (x.command === script || !!x.command?.startsWith(quote(script) + ' '));
+const ours = (x, script) => runs(x, script) || runs(x, OLD_SCRIPT);
+const strip = (groups, script) => groups
+  .map((g) => (g.hooks?.some((x) => ours(x, script)) ? { ...g, hooks: g.hooks.filter((x) => !ours(x, script)) } : g))
+  .filter((g) => !g.hooks || g.hooks.length);
+const renamed = (x, script) => !runs(x, OLD_SCRIPT) ? x
+  : { ...x, command: x.command === OLD_SCRIPT ? script : quote(script) + x.command.slice(quote(OLD_SCRIPT).length) };
+
 export function withoutOurs(hooks, script) {
   const out = {};
   for (const [ev, groups] of Object.entries(hooks || {})) {
-    const kept = groups
-      .map((g) => (g.hooks?.some((x) => ours(x, script)) ? { ...g, hooks: g.hooks.filter((x) => !ours(x, script)) } : g))
-      .filter((g) => !g.hooks || g.hooks.length);
+    const kept = strip(groups, script);
     if (kept.length) out[ev] = kept;
   }
   return out;
 }
-/** Ours go last: Codex remembers the trust given to the others by their position. */
+/** Codex remembers the trust given to each hook by its position: ours go last, and stay where they are if they are already right. */
 export function withOurs(id, hooks, script) {
-  const out = withoutOurs(hooks, script);
-  for (const [ev, groups] of Object.entries(AGENTS[id].hooks(script))) out[ev] = [...(out[ev] || []), ...groups];
+  const want = AGENTS[id].hooks(script);
+  const out = {};
+  for (const ev of new Set([...Object.keys(hooks || {}), ...Object.keys(want)])) {
+    const groups = (hooks?.[ev] || []).map((g) => (g.hooks ? { ...g, hooks: g.hooks.map((x) => renamed(x, script)) } : g));
+    const mine = groups.filter((g) => g.hooks?.some((x) => ours(x, script)));
+    const next = isDeepStrictEqual(mine, want[ev]) ? groups : [...strip(groups, script), ...(want[ev] || [])];
+    if (next.length) out[ev] = next;
+  }
   return out;
 }
 
@@ -90,8 +114,8 @@ function editHooks(id, change) {
   const backup = path.join(DIR, `${id === 'claude' ? 'settings' : id}-backup-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
   fs.writeFileSync(backup, raw, { mode: 0o600 });
   fs.mkdirSync(path.dirname(real), { recursive: true });
-  fs.writeFileSync(real + '.claudewatch-tmp', JSON.stringify(next, null, 2) + '\n', { mode: fs.existsSync(real) ? fs.statSync(real).mode & 0o777 : 0o600 });
-  fs.renameSync(real + '.claudewatch-tmp', real);
+  fs.writeFileSync(real + '.sudoclock-tmp', JSON.stringify(next, null, 2) + '\n', { mode: fs.existsSync(real) ? fs.statSync(real).mode & 0o777 : 0o600 });
+  fs.renameSync(real + '.sudoclock-tmp', real);
   return backup;
 }
 
@@ -115,10 +139,19 @@ export function disconnect(id) {
   return backup;
 }
 
-export function isConnected(id) {
-  if (isOff(id)) return false;
-  try { return Object.values(JSON.parse(fs.readFileSync(AGENTS[id].file, 'utf8')).hooks || {}).flat().some((g) => g.hooks?.some((x) => ours(x, SCRIPT))); }
+function hasHooks(id, script) {
+  try { return Object.values(JSON.parse(fs.readFileSync(AGENTS[id].file, 'utf8')).hooks || {}).flat().some((g) => g.hooks?.some((x) => runs(x, script))); }
   catch { return false; }
+}
+export const isConnected = (id) => !isOff(id) && hasHooks(id, SCRIPT);
+
+/** Connected under the old name. Its list of agents to leave alone is carried over too. */
+export function wasConnected(id) {
+  return !!OLD && hasHooks(id, OLD_SCRIPT);
+}
+export function keepOldChoices() {
+  if (!OLD || fs.existsSync(OFF) || !fs.existsSync(path.join(OLD, 'agents-off.json'))) return;
+  fs.copyFileSync(path.join(OLD, 'agents-off.json'), OFF);
 }
 
 /** missing: not on this computer. off. review: Codex ignores our hooks until its user approves them there. on. */

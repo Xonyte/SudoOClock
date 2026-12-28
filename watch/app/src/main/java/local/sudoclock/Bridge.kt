@@ -1,4 +1,4 @@
-package local.claudewatch
+package local.sudoclock
 
 import android.annotation.SuppressLint
 import android.content.Context
@@ -108,7 +108,7 @@ object Bridge {
     @Volatile private var pauses = 0 // in a row, without reaching the computer
     @Volatile private var polling: HttpsURLConnection? = null
     private val awake by lazy {
-        context.getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "claudewatch:live").apply { setReferenceCounted(false) }
+        context.getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sudoclock:live").apply { setReferenceCounted(false) }
     }
     @Volatile private var wifi: Network? = null
     private var wifiCallback: ConnectivityManager.NetworkCallback? = null
@@ -422,7 +422,7 @@ object Bridge {
             override fun onServiceLost(info: NsdServiceInfo) {}
         }
         val found = linkedMapOf<String, Computer>()
-        nsd.discoverServices("_claudewatch._tcp", NsdManager.PROTOCOL_DNS_SD, listener)
+        nsd.discoverServices("_sudoclock._tcp", NsdManager.PROTOCOL_DNS_SD, listener)
         try {
             withTimeoutOrNull(15_000) {
                 while (true) {

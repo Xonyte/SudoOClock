@@ -1,4 +1,4 @@
-package local.claudewatch
+package local.sudoclock
 
 import android.Manifest
 import android.app.AlarmManager
@@ -191,7 +191,7 @@ class AlertService : Service() {
         }
     }
 
-    /** What Claude is doing, in a few words: the session that matters most, then how many others. */
+    /** What the agents are doing, in a few words: the session that matters most, then how many others. */
     private fun summary(s: UiState): String {
         val top = s.sessions.minByOrNull { when (it.status) { "waiting" -> 0; "busy" -> 1; else -> 2 } }
         return when {

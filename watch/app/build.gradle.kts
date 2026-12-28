@@ -4,14 +4,14 @@ plugins {
 }
 
 android {
-    namespace = "local.claudewatch"
+    namespace = "local.sudoclock"
     compileSdk = 37
     defaultConfig {
-        applicationId = "local.claudewatch"
+        applicationId = "local.sudoclock"
         minSdk = 30 // Wear OS 3
         targetSdk = 37 // required by Wear Widgets
-        versionCode = 7
-        versionName = "1.6"
+        versionCode = 8
+        versionName = "1.7"
     }
     buildTypes {
         release {

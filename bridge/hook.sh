@@ -1,7 +1,7 @@
 #!/bin/sh
 # Sudo O'Clock hook. Usage: hook.sh start|event|decide|wait [agent]   (hook JSON on stdin)
 # Never breaks the agent: if the bridge is not running, every mode exits 0 silently.
-DIR="${CLAUDEWATCH_HOME:-$HOME/.claudewatch}"
+DIR="${SUDOCLOCK_HOME:-$HOME/.sudoclock}"
 SOCK="$DIR/hook.sock"
 HERE=$(cd "$(dirname "$0")" && pwd)
 AGENT_PID=$PPID

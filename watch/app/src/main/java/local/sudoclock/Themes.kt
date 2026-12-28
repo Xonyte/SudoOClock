@@ -1,4 +1,4 @@
-package local.claudewatch
+package local.sudoclock
 
 import android.content.Context
 import android.content.SharedPreferences

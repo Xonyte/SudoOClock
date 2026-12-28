@@ -18,6 +18,9 @@ const TEXT = {
     questionThere: 'Asks a question: answer on the computer',
     accessTo: (dirs) => `access to ${dirs}`,
     thinking: 'Thinking…',
+    by: (who, what) => `${who}: ${what}`,
+    subagents: (n) => (n === 1 ? '1 subagent at work' : `${n} subagents at work`),
+    compacting: 'Compacting the conversation…',
     gotMessage: 'Got your message',
     failed: (why) => `Error: ${why}`,
     stopped: 'Stopped from the watch.',
@@ -53,6 +56,7 @@ const TEXT = {
     startFailed: (log) => `The bridge does not start. See ${log}`,
     hooksAdded: (file, backup) => `Hooks added to ${file}\nBackup: ${backup}`,
     installed: "Bridge running. Open Sudo O'Clock on the watch and accept the request that appears here:\nfrom then on every Claude Code session shows up by itself.\nTo follow Codex too: sudoclock connect codex",
+    renamed: (dir) => `\nThe app has a new name: remove the old one from the watch, install the new one and link it again.\nThe old copy in ${dir} is no longer used: you can delete it.`,
     hooksRemoved: (file, backup) => `Hooks removed from ${file}\nBackup: ${backup}`,
     uninstalled: (dir) => `Bridge stopped.\nTo delete the certificate and the linked watches too, delete ${dir}`,
     agent_on: 'connected',
@@ -86,6 +90,9 @@ const TEXT = {
     questionThere: 'Fa una domanda: rispondi sul computer',
     accessTo: (dirs) => `accesso a ${dirs}`,
     thinking: 'Sta pensando…',
+    by: (who, what) => `${who}: ${what}`,
+    subagents: (n) => (n === 1 ? '1 subagente al lavoro' : `${n} subagenti al lavoro`),
+    compacting: 'Riassume la conversazione…',
     gotMessage: 'Ha ricevuto il messaggio',
     failed: (why) => `Errore: ${why}`,
     stopped: 'Fermato dall’orologio.',
@@ -119,6 +126,7 @@ const TEXT = {
     startFailed: (log) => `Il bridge non parte. Guarda ${log}`,
     hooksAdded: (file, backup) => `Hook aggiunti a ${file}\nCopia di sicurezza: ${backup}`,
     installed: "Bridge attivo. Apri Sudo O'Clock sull’orologio e accetta la richiesta che compare qui:\nda lì in poi ogni sessione di Claude Code compare da sola.\nPer seguire anche Codex: sudoclock connect codex",
+    renamed: (dir) => `\nL’app ha un nuovo nome: togli quella vecchia dall’orologio, installa la nuova e collegala di nuovo.\nLa vecchia copia in ${dir} non serve più: puoi eliminarla.`,
     hooksRemoved: (file, backup) => `Hook rimossi da ${file}\nCopia di sicurezza: ${backup}`,
     uninstalled: (dir) => `Bridge fermo.\nPer cancellare anche certificato e associazioni, elimina ${dir}`,
     agent_on: 'collegato',
@@ -147,7 +155,7 @@ const pick = (tag) => (/^it\b/i.test(String(tag).trim().replace('_', '-')) ? 'it
 let system;
 export function systemLang() {
   if (system) return system;
-  let tag = process.env.CLAUDEWATCH_LANG;
+  let tag = process.env.SUDOCLOCK_LANG;
   if (!tag && process.platform === 'darwin') { // LANG is often missing when Claude Code is not opened from a terminal
     try { tag = /[A-Za-z][\w-]+/.exec(execFileSync('/usr/bin/defaults', ['read', '-g', 'AppleLanguages'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }))?.[0]; } catch {}
   }
@@ -168,5 +176,5 @@ export const isMsg = (v) => v instanceof Message;
 export function render(v, lang) {
   if (!isMsg(v)) return v;
   const t = TEXT[lang][v.key];
-  return typeof t === 'function' ? t(...v.args) : t;
+  return typeof t === 'function' ? t(...v.args.map((a) => render(a, lang))) : t;
 }

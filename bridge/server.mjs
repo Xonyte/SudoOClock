@@ -12,18 +12,20 @@ import { AGENTS, connect, disconnect, findAgent, isConnected, isOff, listAgents,
 import { activeCodex } from './codex.mjs';
 import { isMsg, local, msg, render, requestLang, systemLang } from './text.mjs';
 
-const DIR = process.env.CLAUDEWATCH_HOME || path.join(os.homedir(), '.claudewatch');
-const PORT = Number(process.env.CLAUDEWATCH_PORT || 8787);
+const DIR = process.env.SUDOCLOCK_HOME || path.join(os.homedir(), '.sudoclock');
+const PORT = Number(process.env.SUDOCLOCK_PORT || 8787);
 const SOCK = path.join(DIR, 'hook.sock');
 const TOKENS = path.join(DIR, 'tokens.json');
 const HOST = os.hostname().split('.')[0];
 const HOOK_POLL_MS = 50_000;
 const WATCH_POLL_MS = 25_000;
 const QUIET_POLL_MS = 240_000; // app closed: the watch sleeps between one answer and the next
-const NOTIFY_DELAY_MS = Number(process.env.CLAUDEWATCH_NOTIFY_DELAY || 4000); // time to answer on the Mac first
+const NOTIFY_DELAY_MS = Number(process.env.SUDOCLOCK_NOTIFY_DELAY || 4000); // time to answer on the Mac first
 const DETAIL_MAX = 2500;
 const BLIND_HOLD_MS = 30_000; // how long Codex waits for the watch when we cannot tell if someone is at the computer
-const FAILED_MS = Number(process.env.CLAUDEWATCH_FAILED || 20_000); // Codex tries again by itself: only then is it an error
+const FAILED_MS = Number(process.env.SUDOCLOCK_FAILED || 20_000); // Codex tries again by itself: only then is it an error
+const SETTLE_MS = Number(process.env.SUDOCLOCK_SETTLE || 5000); // the last subagent is done: time for its session to pick up the work again
+const COMPACT_MAX_MS = 5 * 60_000; // a compaction that fails says nothing
 const LONG_TURN_MS = 30_000; // shorter turns do not buzz the wrist, unless started from it
 
 fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
@@ -96,7 +98,8 @@ function getSession(input, req) {
 
 function createSession(id, agent) {
   const s = { id, agent, status: 'idle', title: '', last: '', activity: '', updated: Date.now(),
-    queue: [], stop: false, turnStart: 0, fromWatch: false, waiter: null, waiterId: null, retired: new Set() };
+    queue: [], stop: false, turnStart: 0, fromWatch: false, waiter: null, waiterId: null, retired: new Set(),
+    agents: new Map(), gone: new Set(), paused: false, compacting: false }; // agents: subagents at work, id -> type
   sessions.set(id, s);
   const text = startedText(s);
   if (text) adopt(s, text);
@@ -212,6 +215,52 @@ function answerRequest(b) {
   return [200, { ok: true }];
 }
 
+// ---------- subagents ----------
+// They share their parent's session id: only agent_id tells their events apart, and those say nothing about the parent's
+// turn. The parent may end its turn while they work in the background: the session is then paused, not done.
+const agentLabel = (s, input) => s.agents.get(input.agent_id) || oneLine(input.agent_type, 30);
+const by = (s, input, what) => (input.agent_id && agentLabel(s, input) ? msg('by', agentLabel(s, input), what) : what);
+
+function trackAgent(s, id, type) {
+  // Without a type it is one of the agent's own helpers. Hooks may arrive out of order: whoever is gone stays gone.
+  if (id && type && !s.gone.has(id)) s.agents.set(id, oneLine(type, 30));
+}
+function agentGone(s, id) {
+  if (!id) return;
+  s.agents.delete(id);
+  s.gone.add(id);
+  if (s.gone.size > 100) s.gone.delete(s.gone.values().next().value);
+  withdraw((r) => r.sessionId === s.id && r.agentId === id);
+  if (s.status !== 'idle') return;
+  s.activity = s.agents.size ? msg('subagents', s.agents.size) : s.paused ? msg('thinking') : '';
+  if (s.agents.size) return;
+  if (!s.paused) s.stop = false;
+  else { // normally the parent goes on by itself: if it does not, this was the end
+    clearTimeout(s.settling);
+    s.settling = setTimeout(() => endTurn(s, false, '', s.last, s.stop), SETTLE_MS).unref();
+  }
+}
+
+/** The session itself is at work, whatever it was waiting for. */
+function goesOn(s) {
+  clearTimeout(s.settling);
+  s.status = 'busy'; s.paused = s.compacting = false;
+}
+
+function startCompact(s) {
+  if (s.status === 'idle' && !s.paused) { // asked by hand, between one turn and the next
+    s.compacting = true;
+    s.status = 'busy';
+    s.settling = setTimeout(() => { endCompact(s); changed(); }, COMPACT_MAX_MS).unref();
+  }
+  s.activity = msg('compacting');
+}
+function endCompact(s) {
+  if (s.compacting) { clearTimeout(s.settling); s.status = 'idle'; s.stop = false; }
+  s.activity = s.compacting ? '' : msg('thinking');
+  s.compacting = false;
+}
+
 // ---------- hook side ----------
 function onEvent(input, req) {
   const s = getSession(input, req);
@@ -224,6 +273,7 @@ function onEvent(input, req) {
   if (input.hook_event_name !== 'PostModelRequest' && !input.agent_id) clearTimeout(s.failing); // it goes on: the error was not the last word
   switch (input.hook_event_name) {
     case 'SessionStart':
+      if (input.source === 'compact') endCompact(s);
       // Codex says nothing about the conversation that /clear leaves behind. Its windows may share one process:
       // take the last one used in that folder, and only if it is at rest.
       if (codex && input.source === 'clear') {
@@ -238,13 +288,17 @@ function onEvent(input, req) {
         s.title = oneLine(p, 90);
       }
       s.turnId = input.turn_id;
-      s.status = 'busy'; s.activity = msg('thinking'); s.turnStart = Date.now(); s.stop = s.refused = false;
-      withdraw(mine);
+      goesOn(s); s.activity = msg('thinking');
+      // News from a subagent: the same work goes on, and so does a Stop pressed meanwhile.
+      if (p.trimStart().startsWith('<task-notification>')) s.turnStart ||= Date.now();
+      else { s.turnStart = Date.now(); s.stop = s.refused = false; }
+      withdraw((r) => mine(r) && !s.agents.has(r.agentId));
       break;
     }
     case 'PreToolUse':
-      if (s.status !== 'busy') { s.status = 'busy'; s.turnStart = Date.now(); }
-      s.activity = oneLine(describe(input.tool_name, input.tool_input).summary, 90);
+      if (input.agent_id) trackAgent(s, input.agent_id, input.agent_type);
+      else { goesOn(s); s.turnStart ||= Date.now(); }
+      s.activity = by(s, input, oneLine(describe(input.tool_name, input.tool_input).summary, 90));
       if (codex && s.stop) { // it cannot be interrupted from a hook: refuse every action until it gives up
         s.refused = true;
         changed();
@@ -259,12 +313,24 @@ function onEvent(input, req) {
     case 'PostToolUse': case 'PostToolUseFailure': {
       // Answered on the computer: Claude Code leaves our hook running, so withdraw it ourselves.
       const same = JSON.stringify(input.tool_input);
-      withdraw((r) => mine(r) && r.tool === input.tool_name &&
+      withdraw((r) => mine(r) && r.tool === input.tool_name && (!r.agentId || !input.agent_id || r.agentId === input.agent_id) &&
         (r.tool === 'AskUserQuestion' || r.tool === 'ExitPlanMode' || JSON.stringify(r.input) === same));
       break;
     }
+    case 'SubagentStart':
+      s.gone.delete(input.agent_id); // it can be resumed
+      trackAgent(s, input.agent_id, input.agent_type);
+      break;
+    case 'SubagentStop': agentGone(s, input.agent_id); break;
+    case 'PreCompact': if (!input.agent_id) startCompact(s); break;
+    case 'PostCompact': if (!input.agent_id) endCompact(s); break;
     case 'Stop': case 'StopFailure': case 'Interrupt': {
       const stopped = s.refused;
+      // Claude Code lists what still runs, which also covers a start or an end we missed. Codex does not: take the turn as over.
+      if (Array.isArray(input.background_tasks)) {
+        s.agents.clear();
+        for (const t of input.background_tasks) if (t?.type === 'subagent') trackAgent(s, t.id, t.agent_type || 'agent');
+      } else if (input.hook_event_name !== 'StopFailure') s.agents.clear();
       endTurn(s, input.hook_event_name === 'StopFailure', input.error || '', plain(input.last_assistant_message), input.hook_event_name === 'Interrupt' || stopped);
       if (stopped) s.last = msg('stopped');
       break;
@@ -273,8 +339,11 @@ function onEvent(input, req) {
   }
   changed();
   if (!codex && s.stop && ['PreToolUse', 'PostToolUse', 'PostToolUseFailure'].includes(input.hook_event_name)) {
-    s.stop = false; s.status = 'idle'; s.activity = ''; s.last = msg('stopped');
-    changed();
+    if (!input.agent_id) { // the parent. Subagents still at work are stopped at their own next action
+      s.status = 'idle'; s.activity = ''; s.last = msg('stopped');
+      s.stop = s.paused = s.agents.size > 0;
+      changed();
+    }
     return JSON.stringify({ continue: false, stopReason: local('stopReason') });
   }
   return '';
@@ -282,10 +351,14 @@ function onEvent(input, req) {
 
 function endTurn(s, failed, error, last, silent) {
   const long = s.turnStart && Date.now() - s.turnStart > LONG_TURN_MS;
-  withdraw((r) => r.sessionId === s.id);
-  s.status = 'idle'; s.activity = ''; s.stop = s.refused = false;
+  withdraw((r) => r.sessionId === s.id && !s.agents.has(r.agentId));
+  clearTimeout(s.settling);
+  s.status = 'idle'; s.activity = ''; s.compacting = false;
   if (last) s.last = clip(last, 3000);
   else if (failed) s.last = clip(msg('failed', error || 'API'), 3000);
+  s.paused = !failed && s.agents.size > 0;
+  if (s.paused) { s.activity = msg('subagents', s.agents.size); return changed(); } // the alert waits for the real end
+  s.stop = s.refused = false;
   if (!silent && (long || s.fromWatch) && !s.queue.length) pushEvent(failed ? 'error' : 'done', s, s.last);
   s.turnStart = 0;
   changed();
@@ -294,7 +367,7 @@ const errorText = (e) => { try { return JSON.parse(e).error.message; } catch { r
 
 /** Seconds since someone last touched this computer, or null when there is no way to know. */
 const idleSeconds = () => new Promise((ok) => {
-  const [cmd, args, read] = process.env.CLAUDEWATCH_IDLE ? [process.env.CLAUDEWATCH_IDLE, [], (out) => parseFloat(out)]
+  const [cmd, args, read] = process.env.SUDOCLOCK_IDLE ? [process.env.SUDOCLOCK_IDLE, [], (out) => parseFloat(out)]
     : process.platform === 'darwin' ? ['/usr/sbin/ioreg', ['-c', 'IOHIDSystem', '-r', '-d', '1', '-k', 'HIDIdleTime'], (out) => /"HIDIdleTime" = (\d+)/.exec(out)?.[1] / 1e9]
     : ['xprintidle', [], (out) => parseFloat(out) / 1000];
   execFile(cmd, args, { timeout: 2000 }, (err, out) => { const n = err ? NaN : read(out); ok(Number.isFinite(n) ? n : null); });
@@ -323,11 +396,12 @@ function onDecide(input, req, res) {
     if (Date.now() - watchSeen() > 60_000) return res.end(''); // it would only keep the prompt away
   }
   const tool = input.tool_name;
+  trackAgent(s, input.agent_id, input.agent_type);
   const { summary, detail } = describe(tool, input.tool_input);
   const special = tool === 'AskUserQuestion' || tool === 'ExitPlanMode';
   const always = special || s.agent === 'codex' ? null : (input.permission_suggestions || [])
     .find((u) => (u.type === 'addRules' && u.behavior === 'allow') || u.type === 'addDirectories') || null;
-  const r = addRequest(s, { tool, input: input.tool_input || {}, summary: oneLine(summary, 140), detail: clip(detail, DETAIL_MAX), always,
+  const r = addRequest(s, { tool, input: input.tool_input || {}, agentId: input.agent_id, summary: by(s, input, oneLine(summary, 140)), detail: clip(detail, DETAIL_MAX), always,
     risky: isRisky(tool, input.tool_input || {}, s.cwd, detail), reply: hookReply(s.agent, res) });
   res.on('close', () => finish(r, null));
   if (s.agent === 'codex') giveBackWhenHere(r, !!req.headers['x-remote']);
@@ -374,7 +448,8 @@ function flush(s) {
   const text = s.queue.splice(0).join('\n\n');
   s.retired.add(s.waiterId);
   s.waiterId = null;
-  s.status = 'busy'; s.activity = msg('gotMessage'); s.turnStart ||= Date.now();
+  if (s.paused) s.stop = false;
+  goesOn(s); s.activity = msg('gotMessage'); s.turnStart ||= Date.now();
   s.waiter('send' + wrap(text));
 }
 
@@ -382,6 +457,7 @@ function dropSession(s) {
   withdraw((r) => r.sessionId === s.id);
   s.waiter?.('release');
   clearTimeout(s.failing);
+  clearTimeout(s.settling);
   sessions.delete(s.id);
 }
 
@@ -396,7 +472,8 @@ setInterval(() => {
 const watchSeen = () => (pollers.size ? Date.now() : lastWatchSeen);
 // With the app closed a request exists only once it is worth an alert: until then it may be answered on the computer.
 const visible = (quiet) => [...requests.values()].filter((r) => !quiet || r.notify);
-const statusOf = (s, quiet) => (visible(quiet).some((r) => r.sessionId === s.id) ? 'waiting' : s.status);
+const working = (s) => s.status === 'busy' || s.paused || s.agents.size > 0;
+const statusOf = (s, quiet) => (visible(quiet).some((r) => r.sessionId === s.id) ? 'waiting' : working(s) ? 'busy' : s.status);
 
 function snapshot(quiet = false, lang = systemLang()) {
   const t = (v) => render(v, lang);
@@ -475,7 +552,7 @@ async function refreshCodex() {
   } catch { /* lsof or local metadata unavailable: hooks still work */ }
   finally { scanning = false; }
 }
-setInterval(refreshCodex, Number(process.env.CLAUDEWATCH_SCAN_MS || 10_000)).unref();
+setInterval(refreshCodex, Number(process.env.SUDOCLOCK_SCAN_MS || 10_000)).unref();
 
 async function setAgent(id, on) {
   if (!Object.hasOwn(AGENTS, id || '')) return [400, { error: msg('unknownAgent') }];
@@ -499,7 +576,7 @@ function startSession(b, res) {
 
 function startClaude(project, text, res) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^CLAUDE(CODE|_CODE|_EFFORT|_PROJECT)/.test(k)));
-  const extra = process.env.CLAUDEWATCH_CLAUDE_ARGS ? JSON.parse(process.env.CLAUDEWATCH_CLAUDE_ARGS) : [];
+  const extra = process.env.SUDOCLOCK_CLAUDE_ARGS ? JSON.parse(process.env.SUDOCLOCK_CLAUDE_ARGS) : [];
   // execFile: no shell. "--" keeps dictated text from being read as a flag.
   execFile(findAgent('claude') || 'claude', ['--bg', ...extra, '--', text], { cwd: project.path, env, timeout: 30_000 }, (err, out, errOut) => {
     if (err) { log('new session failed', errOut || err.message); return json(res, 500, { error: oneLine(errOut || err.message, 200) }); }
@@ -536,8 +613,8 @@ const stopSession = (b) => sessionAction(b, (s) => {
   if (pending.length) {
     for (const r of pending) finish(r, { behavior: 'deny', message: 'Stopped from the watch.', interrupt: true });
     if (s.agent === 'codex') s.stop = s.refused = true; // the refusal alone does not end its turn
-    else { s.status = 'idle'; s.activity = ''; }
-  } else if (s.status === 'busy') s.stop = true; // applied at the next tool call
+    else { s.status = 'idle'; s.activity = ''; s.stop = s.agents.size > 0; }
+  } else if (working(s)) s.stop = true; // applied at the next tool call
   if (s.agent !== 'codex') s.queue = [];
   changed();
   return [200, { ok: true }];
@@ -550,7 +627,7 @@ let asking = false;
 let askAgainAt = 0; // anyone on the network can ask: do not let them flood the screen
 function dialog(message) { // [command, args, how to read its outcome], or null when there is no screen to ask on
   const yes = local('connect'), no = local('decline');
-  if (process.env.CLAUDEWATCH_ASK) return [process.env.CLAUDEWATCH_ASK, [message], (code, out) => (code ? null : out.trim() === yes)];
+  if (process.env.SUDOCLOCK_ASK) return [process.env.SUDOCLOCK_ASK, [message], (code, out) => (code ? null : out.trim() === yes)];
   if (process.platform === 'darwin') {
     return ['/usr/bin/osascript', ['-e', `on run {m, okLabel, noLabel}
       beep
@@ -661,7 +738,7 @@ function certificate() {
   if (!fs.existsSync(key) || !fs.existsSync(cert)) {
     execFileSync(process.platform === 'darwin' ? '/usr/bin/openssl' : 'openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
       '-pkeyopt', 'ec_param_enc:named_curve', '-nodes',
-      '-sha256', '-days', '3650', '-subj', '/CN=ClaudeWatch', '-keyout', key, '-out', cert], { stdio: 'pipe' });
+      '-sha256', '-days', '3650', '-subj', '/CN=SudoOClock', '-keyout', key, '-out', cert], { stdio: 'pipe' });
     fs.chmodSync(key, 0o600);
   }
   return { key: fs.readFileSync(key), cert: fs.readFileSync(cert) };
@@ -706,12 +783,12 @@ watchServer.listen(PORT, () => {
   try { fs.unlinkSync(SOCK); } catch {}
   process.umask(0o077);
   hookServer.listen(SOCK, () => log(`ready on ${lanIps().join(', ')} port ${PORT}`));
-  if (!process.env.CLAUDEWATCH_NO_MDNS) {
+  if (!process.env.SUDOCLOCK_NO_MDNS) {
     // The id lets a paired watch find this computer again when its address changes.
     const id = `id=${PIN.slice(0, 16)}`;
     mdns = process.platform === 'darwin'
-      ? spawn('/usr/bin/dns-sd', ['-R', HOST, '_claudewatch._tcp', 'local', String(PORT), id], { stdio: 'ignore' })
-      : spawn('avahi-publish', ['-s', HOST, '_claudewatch._tcp', String(PORT), id], { stdio: 'ignore' });
+      ? spawn('/usr/bin/dns-sd', ['-R', HOST, '_sudoclock._tcp', 'local', String(PORT), id], { stdio: 'ignore' })
+      : spawn('avahi-publish', ['-s', HOST, '_sudoclock._tcp', String(PORT), id], { stdio: 'ignore' });
     mdns.on('error', (e) => log('mdns', e.message));
   }
 });

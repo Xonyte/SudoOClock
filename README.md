@@ -44,7 +44,7 @@ Download this repository (**Code > Download ZIP**, or `git clone`), open a termi
 ./sudoclock install
 ```
 
-This copies the bridge (the small program the watch talks to) to `~/.claudewatch` and adds its hooks to
+This copies the bridge (the small program the watch talks to) to `~/.sudoclock` and adds its hooks to
 `~/.claude/settings.json`, after saving a backup. Your other hooks are left alone. Codex is connected later, from the watch. If macOS asks whether `node` may
 accept incoming connections, allow it.
 
@@ -99,7 +99,8 @@ The app is not on the Play Store, so you install it from the computer over Wi-Fi
   port shown on the right screen. The ports change every time you turn Wireless debugging on.
 - **`more than one device/emulator`**: run `adb devices`, then `adb -s IP:PORT install SudoOClock.apk`.
 - **`INSTALL_FAILED_UPDATE_INCOMPATIBLE`**: the installed copy was signed with another key, for example because you built
-  it yourself. Run `adb uninstall local.claudewatch`, install again and pair the watch again.
+  it yourself. Run `adb uninstall local.sudoclock`, install again and pair the watch again.
+- **Sudo O'Clock appears twice**: one is version 1.6 or earlier. See [Updating](#updating-and-uninstalling).
 
 </details>
 
@@ -146,7 +147,14 @@ it running before you open a session.
 **To update**, download the new version of this repository and run `./sudoclock install` again. For the watch, reconnect
 `adb` as above and run `adb install -r SudoOClock.apk` with the new APK.
 
-**To uninstall**, run `./sudoclock uninstall` and remove the app from the watch. Delete `~/.claudewatch` as well to remove
+**From version 1.6 or earlier**, the app has a new internal name, so the watch sees it as a different app:
+
+1. Run `./sudoclock install`. It moves the hooks to the new copy and stops the old one.
+2. Remove the old app with `adb uninstall local.claudewatch`, install the new APK and link the watch again.
+3. If you use Codex, approve the hooks again with `/hooks`.
+4. Delete `~/.claudewatch`: it is no longer used. It also holds the old backups of your settings.
+
+**To uninstall**, run `./sudoclock uninstall` and remove the app from the watch. Delete `~/.sudoclock` as well to remove
 the certificate, the linked watches and the settings backups.
 
 ## Good to know
@@ -157,6 +165,8 @@ the certificate, the linked watches and the settings backups.
 - **Stop** takes effect at the agent's next action: it does not interrupt a command that is already running.
 - New Claude Code sessions start in the background (`claude --bg`); list them on the computer with `claude agents`. In Git projects
   they work in a separate worktree.
+- When Claude Code ends its turn but subagents still work in the background, the session stays "working" and the "done"
+  alert comes at the real end. A request made by a subagent starts with its name, for example `Explore: npm test`.
 - A permission request becomes an alert after 4 seconds, so you have time to answer on the computer. You only get a "done"
   alert for work that took over 30 seconds or was started from the watch.
 - In `auto` mode Claude Code approves almost everything by itself, so the watch mostly receives questions.
@@ -202,8 +212,7 @@ the certificate, the linked watches and the settings backups.
 - `bridge/codex.mjs` discovers loaded local sessions. It uses Codex's local app-server over stdio only to check hook trust.
 - `bridge/text.mjs`: the bridge's texts in English and Italian. The app's are in `watch/app/src/main/res/values*/strings.xml`.
 - `watch/`: the watch app, in Kotlin with Compose for Wear OS.
-- The project used to be called ClaudeWatch. Internal identifiers (`local.claudewatch`, `~/.claudewatch`,
-  `_claudewatch._tcp`, `CLAUDEWATCH_*`) keep the old name, so that existing installations keep working.
+- The old name survives only in `bridge/agents.mjs`, where `install` looks for a copy of version 1.6 or earlier to replace.
 
 Run the bridge tests:
 

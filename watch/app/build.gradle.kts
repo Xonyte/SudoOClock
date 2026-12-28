@@ -13,6 +13,10 @@ android {
         versionCode = 8
         versionName = "1.7"
     }
+    // To sign alike on several computers: copy ~/.android/debug.keystore from one of them to watch/ on the others.
+    signingConfigs.getByName("debug") {
+        rootProject.file("debug.keystore").takeIf { it.exists() }?.let { storeFile = it }
+    }
     buildTypes {
         release {
             // Personal sideload: the local debug key is enough, no store involved.

@@ -1,0 +1,4 @@
+# The shell scripts must keep Unix line endings, even in a copy cloned on Windows.
+* text=auto eol=lf
+*.bat -text
+*.jar binary

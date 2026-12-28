@@ -159,6 +159,7 @@ export function systemLang() {
   if (!tag && process.platform === 'darwin') { // LANG is often missing when Claude Code is not opened from a terminal
     try { tag = /[A-Za-z][\w-]+/.exec(execFileSync('/usr/bin/defaults', ['read', '-g', 'AppleLanguages'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }))?.[0]; } catch {}
   }
+  if (!tag && process.platform === 'win32') tag = Intl.DateTimeFormat().resolvedOptions().locale; // no LANG there
   tag ||= process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || 'en';
   return (system = pick(tag));
 }

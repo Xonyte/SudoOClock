@@ -30,7 +30,7 @@ computer follow the language of the system.
   (tested with Codex CLI 0.172). For already-open Codex sessions, use Node 24 and `lsof` (included on macOS).
   - **macOS**: tested
   - **Linux**: should work, but is untested; it also needs `curl`, `openssl`, `zenity` and `avahi-utils`
-  - **Windows**: not supported
+  - **Windows 10 and 11**: tested on Windows 11 with Claude Code. Codex is untested there, and shows only the sessions seen through hooks
 - The watch and the computer on the **same Wi-Fi network**
 - `adb`, only to install the app on the watch
 
@@ -44,9 +44,12 @@ Download this repository (**Code > Download ZIP**, or `git clone`), open a termi
 ./sudoclock install
 ```
 
+On Windows, use PowerShell and write `.\sudoclock` instead of `./sudoclock`, here and in all the commands below.
+
 This copies the bridge (the small program the watch talks to) to `~/.sudoclock` and adds its hooks to
 `~/.claude/settings.json`, after saving a backup. Your other hooks are left alone. Codex is connected later, from the watch. If macOS asks whether `node` may
-accept incoming connections, allow it.
+accept incoming connections, allow it. Windows Firewall asks the same about Node.js: allow it on **private networks** (it takes
+an administrator), and check that your Wi-Fi or Ethernet is set as a private network. Without it the watch cannot connect.
 
 ### 2. Install the app on the watch
 
@@ -56,6 +59,12 @@ The app is not on the Play Store, so you install it from the computer over Wi-Fi
 
    ```sh
    brew install --cask android-platform-tools
+   ```
+
+   On Windows:
+
+   ```powershell
+   winget install Google.PlatformTools
    ```
 
    Otherwise, download Google's [SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools).
@@ -109,7 +118,7 @@ The app is not on the Play Store, so you install it from the computer over Wi-Fi
 1. Open **Sudo O'Clock** on the watch. If it asks for access to nearby devices, allow it: that is how it reaches your
    computer.
 2. The watch finds the computer by itself, and a dialog appears on the computer. If **both screens show the same number**,
-   click **Connect**. If they differ, click **Decline**.
+   click **Connect** (**Yes** on Windows). If they differ, click **Decline** (**No**).
 3. Allow notifications on the watch to turn on **Alerts**.
 
 That's it. From now on, just open Claude Code and the session shows up on the watch.
@@ -201,12 +210,15 @@ the certificate, the linked watches and the settings backups.
   run `./sudoclock unpair` if you lose it.
 - Traffic is encrypted (HTTPS), and the app only accepts the certificate it saw when it was linked. The number you compare
   while linking comes from that certificate, so a different number means something is wrong.
-- The computer listens on port 8787, which requires the watch's token, and on a socket that only your user can open.
+- The computer listens on port 8787, which requires the watch's token, and on a socket that only your user can open (on Windows,
+  a named pipe that other standard users cannot write to).
 
 ## Development
 
 - `bridge/hook.sh`: the hook, the same for every agent. In Claude Code, `PermissionRequest` waits for the watch's answer
   while the normal prompt stays open on the computer. An `asyncRewake` hook stays waiting and wakes the session with your message.
+- `bridge/hook.mjs`: the same hook for Windows, which has no `sh`. Change the two together.
+- `bridge/windows.mjs`: everything Windows does in its own way (pipe, dialog, mDNS, certificate, idle time).
 - `bridge/server.mjs`: the bridge, plain Node.js with no dependencies.
 - `bridge/agents.mjs`: the supported agents, with their hooks. Start here to add one.
 - `bridge/codex.mjs` discovers loaded local sessions. It uses Codex's local app-server over stdio only to check hook trust.
@@ -220,7 +232,7 @@ Run the bridge tests:
 node --test bridge/test/*.mjs
 ```
 
-Build the app with JDK 21 and the Android SDK (platform 37). Set `ANDROID_HOME` to your SDK folder, or open `watch/` in
+Build the app with JDK 17 or 21 and the Android SDK (platform 37). Set `ANDROID_HOME` to your SDK folder, or open `watch/` in
 Android Studio:
 
 ```sh
@@ -229,8 +241,11 @@ cd watch
 adb install app/build/outputs/apk/release/app-release.apk
 ```
 
+On Windows, use `.\gradlew` instead of `./gradlew`.
+
 Builds are signed with your own local debug key, so they cannot be installed over the APK from the releases page:
-uninstall that one first. After changing anything in `bridge/`, run `./sudoclock install` again.
+uninstall that one first. To build on several computers with the same key, copy `~/.android/debug.keystore` from one of them to
+`watch/debug.keystore` on the others: Git ignores it. After changing anything in `bridge/`, run `./sudoclock install` again.
 
 ## License
 

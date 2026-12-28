@@ -1,5 +1,5 @@
 // Sudo O'Clock bridge: hooks of the coding agents <-> watch. No dependencies, no cloud.
-//  - hooks talk to a unix socket (only this user can open it)
+//  - hooks talk to a unix socket, or a named pipe on Windows (only this user can use it)
 //  - the watch talks HTTPS on the local network, with a pairing token and a pinned certificate
 import http from 'node:http';
 import https from 'node:https';
@@ -11,10 +11,11 @@ import { spawn, execFile, execFileSync } from 'node:child_process';
 import { AGENTS, connect, disconnect, findAgent, isConnected, isOff, listAgents, trustedProjects } from './agents.mjs';
 import { activeCodex } from './codex.mjs';
 import { isMsg, local, msg, render, requestLang, systemLang } from './text.mjs';
+import { WIN, announce, command, createCertificate, idleSeconds as windowsIdle, realpath, socketIn, windowsDialog } from './windows.mjs';
 
 const DIR = process.env.SUDOCLOCK_HOME || path.join(os.homedir(), '.sudoclock');
 const PORT = Number(process.env.SUDOCLOCK_PORT || 8787);
-const SOCK = path.join(DIR, 'hook.sock');
+const SOCK = socketIn(DIR);
 const TOKENS = path.join(DIR, 'tokens.json');
 const HOST = os.hostname().split('.')[0];
 const HOOK_POLL_MS = 50_000;
@@ -162,7 +163,7 @@ function describe(tool, i = {}) {
 const READ_ONLY = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebSearch']);
 const EDITS = new Set(['Edit', 'Write', 'NotebookEdit']);
 function realPath(p) { // resolves links even when the file does not exist yet
-  try { return fs.realpathSync(p); } catch {
+  try { return realpath(p); } catch {
     const up = path.dirname(p);
     return up === p ? p : path.join(realPath(up), path.basename(p));
   }
@@ -181,7 +182,8 @@ function isRiskyFile(file, cwd) {
   const root = realPath(cwd), home = realPath(os.homedir());
   const rel = path.relative(root, realPath(path.resolve(cwd, file)));
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return true; // outside the project
-  if (!path.relative(root, home).startsWith('..')) return true; // "project" is the home folder or above
+  const up = path.relative(root, home);
+  if (!up.startsWith('..') && !path.isAbsolute(up)) return true; // "project" is the home folder or above
   return rel.split(path.sep).some((part) => part.startsWith('.')); // .git, .claude, .env and similar
 }
 
@@ -367,10 +369,11 @@ const errorText = (e) => { try { return JSON.parse(e).error.message; } catch { r
 
 /** Seconds since someone last touched this computer, or null when there is no way to know. */
 const idleSeconds = () => new Promise((ok) => {
-  const [cmd, args, read] = process.env.SUDOCLOCK_IDLE ? [process.env.SUDOCLOCK_IDLE, [], (out) => parseFloat(out)]
+  if (WIN && !process.env.SUDOCLOCK_IDLE) return ok(windowsIdle());
+  const [cmd, args, read] = process.env.SUDOCLOCK_IDLE ? [...command(process.env.SUDOCLOCK_IDLE, []), (out) => parseFloat(out)]
     : process.platform === 'darwin' ? ['/usr/sbin/ioreg', ['-c', 'IOHIDSystem', '-r', '-d', '1', '-k', 'HIDIdleTime'], (out) => /"HIDIdleTime" = (\d+)/.exec(out)?.[1] / 1e9]
     : ['xprintidle', [], (out) => parseFloat(out) / 1000];
-  execFile(cmd, args, { timeout: 2000 }, (err, out) => { const n = err ? NaN : read(out); ok(Number.isFinite(n) ? n : null); });
+  execFile(cmd, args, { timeout: 2000, windowsHide: true }, (err, out) => { const n = err ? NaN : read(out); ok(Number.isFinite(n) ? n : null); });
 });
 
 /**
@@ -578,7 +581,7 @@ function startClaude(project, text, res) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^CLAUDE(CODE|_CODE|_EFFORT|_PROJECT)/.test(k)));
   const extra = process.env.SUDOCLOCK_CLAUDE_ARGS ? JSON.parse(process.env.SUDOCLOCK_CLAUDE_ARGS) : [];
   // execFile: no shell. "--" keeps dictated text from being read as a flag.
-  execFile(findAgent('claude') || 'claude', ['--bg', ...extra, '--', text], { cwd: project.path, env, timeout: 30_000 }, (err, out, errOut) => {
+  execFile(...command(findAgent('claude') || 'claude', ['--bg', ...extra, '--', text]), { cwd: project.path, env, timeout: 30_000, windowsHide: true }, (err, out, errOut) => {
     if (err) { log('new session failed', errOut || err.message); return json(res, 500, { error: oneLine(errOut || err.message, 200) }); }
     const short = /claude (?:attach|logs|stop) ([0-9a-f]{8})/.exec(out)?.[1];
     if (short) {
@@ -625,9 +628,10 @@ const stopSession = (b) => sessionAction(b, (s) => {
 const ASK_SECONDS = 60;
 let asking = false;
 let askAgainAt = 0; // anyone on the network can ask: do not let them flood the screen
-function dialog(message) { // [command, args, how to read its outcome], or null when there is no screen to ask on
+function dialog(message) { // [command, args, how to read its outcome, options], or null when there is no screen to ask on
   const yes = local('connect'), no = local('decline');
-  if (process.env.SUDOCLOCK_ASK) return [process.env.SUDOCLOCK_ASK, [message], (code, out) => (code ? null : out.trim() === yes)];
+  if (process.env.SUDOCLOCK_ASK) return [...command(process.env.SUDOCLOCK_ASK, [message]), (code, out) => (code ? null : out.trim() === yes)];
+  if (WIN) return windowsDialog(message, ASK_SECONDS);
   if (process.platform === 'darwin') {
     return ['/usr/bin/osascript', ['-e', `on run {m, okLabel, noLabel}
       beep
@@ -644,7 +648,7 @@ function ask(message, res) { // true, false, undefined (no answer) or null (cann
   const d = dialog(message);
   if (!d) return Promise.resolve(null);
   return new Promise((ok) => {
-    const child = execFile(d[0], d[1], (err, out) => ok(res.destroyed ? undefined : d[2](err ? err.code ?? 1 : 0, out)));
+    const child = execFile(d[0], d[1], d[3] || {}, (err, out) => ok(res.destroyed ? undefined : d[2](err ? err.code ?? 1 : 0, out)));
     res.on('close', () => child.kill()); // the watch gave up: take the dialog away
   });
 }
@@ -736,7 +740,8 @@ const lanIps = () => Object.values(os.networkInterfaces()).flat()
 function certificate() {
   const key = path.join(DIR, 'key.pem'), cert = path.join(DIR, 'cert.pem');
   if (!fs.existsSync(key) || !fs.existsSync(cert)) {
-    execFileSync(process.platform === 'darwin' ? '/usr/bin/openssl' : 'openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    if (WIN) createCertificate(key, cert);
+    else execFileSync(process.platform === 'darwin' ? '/usr/bin/openssl' : 'openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
       '-pkeyopt', 'ec_param_enc:named_curve', '-nodes',
       '-sha256', '-days', '3650', '-subj', '/CN=SudoOClock', '-keyout', key, '-out', cert], { stdio: 'pipe' });
     fs.chmodSync(key, 0o600);
@@ -786,7 +791,7 @@ watchServer.listen(PORT, () => {
   if (!process.env.SUDOCLOCK_NO_MDNS) {
     // The id lets a paired watch find this computer again when its address changes.
     const id = `id=${PIN.slice(0, 16)}`;
-    mdns = process.platform === 'darwin'
+    mdns = WIN ? announce(HOST, os.hostname(), PORT, PIN.slice(0, 16)) : process.platform === 'darwin'
       ? spawn('/usr/bin/dns-sd', ['-R', HOST, '_sudoclock._tcp', 'local', String(PORT), id], { stdio: 'ignore' })
       : spawn('avahi-publish', ['-s', HOST, '_sudoclock._tcp', String(PORT), id], { stdio: 'ignore' });
     mdns.on('error', (e) => log('mdns', e.message));

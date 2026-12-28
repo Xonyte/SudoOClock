@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
+import { WIN, command } from './windows.mjs';
 
 export const CODEX = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const run = promisify(execFile);
@@ -13,7 +14,7 @@ const run = promisify(execFile);
 export async function listHooks(bin) {
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([k]) => !/^(CODEX_(?!HOME$)|OPENAI_)/.test(k)));
-  const child = spawn(bin, ['app-server'], { env, cwd: os.homedir(), stdio: ['pipe', 'pipe', 'ignore'], timeout: 8000 });
+  const child = spawn(...command(bin, ['app-server']), { env, windowsHide: true, cwd: os.homedir(), stdio: ['pipe', 'pipe', 'ignore'], timeout: 8000 });
   child.stdin.on('error', () => {});
   child.on('error', () => child.stdout.destroy());
   const send = (m) => child.stdin.write(JSON.stringify(m) + '\n');
@@ -68,6 +69,7 @@ function readRows(DatabaseSync, file, sql, ids) {
 }
 
 export async function activeCodex() {
+  if (WIN) return []; // no lsof: only the sessions seen through hooks
   const home = fs.realpathSync(CODEX);
   let output;
   try {

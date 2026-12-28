@@ -13,13 +13,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { openThreads } from '../codex.mjs';
 import { LANGUAGES } from '../text.mjs';
 
+const WIN = process.platform === 'win32';
 const BR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sudoclock-')));
 const env = { ...process.env, SUDOCLOCK_HOME: HOME, SUDOCLOCK_PORT: '18787', SUDOCLOCK_NO_MDNS: '1', SUDOCLOCK_LANG: 'en',
   SUDOCLOCK_SETTINGS: path.join(HOME, 'settings.json'), SUDOCLOCK_NOTIFY_DELAY: '500', CLAUDE_CODE_ENTRYPOINT: 'cli', CLAUDE_PROJECT_DIR: '' };
 env.CODEX_HOME = path.join(HOME, 'codex'); // never the real one
 env.SUDOCLOCK_CODEX = path.join(HOME, 'codex.mjs'); // stands in for Codex
-env.SUDOCLOCK_IDLE = path.join(HOME, 'idle.sh'); // stands in for the mouse and keyboard
+env.SUDOCLOCK_IDLE = path.join(HOME, 'idle.mjs'); // stands in for the mouse and keyboard
 env.SUDOCLOCK_FAILED = '300';
 env.SUDOCLOCK_SETTLE = '300';
 fs.mkdirSync(path.join(HOME, 'codex'));
@@ -30,11 +31,11 @@ env.PATH = HOME + path.delimiter + env.PATH;
 const inventory = path.join(HOME, 'open-files');
 fs.writeFileSync(inventory, '');
 fs.writeFileSync(path.join(HOME, 'lsof'), `#!/bin/sh\ncat "${inventory}"\n`, { mode: 0o755 });
-fs.writeFileSync(env.SUDOCLOCK_IDLE, `#!/bin/sh\ncat "${HOME}/idle"\n`, { mode: 0o755 });
+fs.writeFileSync(env.SUDOCLOCK_IDLE, `#!/usr/bin/env node\nimport fs from 'node:fs';\nprocess.stdout.write(fs.readFileSync(${JSON.stringify(path.join(HOME, 'idle'))}));\n`, { mode: 0o755 });
 fs.copyFileSync(path.join(BR, 'test/fake/codex.mjs'), env.SUDOCLOCK_CODEX);
 fs.chmodSync(env.SUDOCLOCK_CODEX, 0o755);
-env.SUDOCLOCK_ASK = path.join(HOME, 'ask.sh'); // stands in for the dialog on the screen
-fs.writeFileSync(env.SUDOCLOCK_ASK, `#!/bin/sh\nprintf '%s' "$1" > "${HOME}/asked"\ncat "${HOME}/reply"\n`, { mode: 0o755 });
+env.SUDOCLOCK_ASK = path.join(HOME, 'ask.mjs'); // stands in for the dialog on the screen
+fs.writeFileSync(env.SUDOCLOCK_ASK, `#!/usr/bin/env node\nimport fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(path.join(HOME, 'asked'))}, process.argv[2]);\nprocess.stdout.write(fs.readFileSync(${JSON.stringify(path.join(HOME, 'reply'))}));\n`, { mode: 0o755 });
 const SID = 'aaaaaaaa-1';
 let token;
 
@@ -45,8 +46,9 @@ const api = (method, p, body, tok = token, lang = '') => new Promise((ok, bad) =
   });
   r.on('error', bad); r.end(body && JSON.stringify(body));
 });
+const runHook = (args, env) => (WIN ? spawn(process.execPath, [path.join(BR, 'hook.mjs'), ...args], { env }) : spawn(path.join(BR, 'hook.sh'), args, { env }));
 function hook(mode, input, agent) {
-  const c = spawn(path.join(BR, 'hook.sh'), agent ? [mode, agent] : [mode], { env });
+  const c = runHook(agent ? [mode, agent] : [mode], env);
   let out = '', err = '';
   c.stdout.on('data', (d) => (out += d)); c.stderr.on('data', (d) => (err += d));
   c.stdin.end(JSON.stringify({ session_id: SID, cwd: '/x/demo', ...input }));
@@ -133,7 +135,7 @@ test('only reads and plain edits inside the project skip the second step', async
   const root = fs.mkdtempSync(path.join(os.homedir(), '.sudoclock-test-'));
   const cwd = path.join(root, 'proj');
   fs.mkdirSync(cwd);
-  fs.symlinkSync('/etc', path.join(cwd, 'link'));
+  fs.symlinkSync(HOME, path.join(cwd, 'link'), 'junction'); // the kind counts only on Windows, where links need special rights
   const cases = [
     ['Read', { file_path: '/etc/hosts' }, false],
     ['Edit', { file_path: `${cwd}/src/new/a.js`, old_string: 'a', new_string: 'b' }, false],
@@ -195,6 +197,13 @@ test('a message wakes the newest waiter; a queued one is delivered later', async
   assert.match(late.err, /dopo/);
 });
 
+test('claude -p is not kept waiting for a message', async () => {
+  const c = runHook(['wait'], { ...env, CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' });
+  c.stdin.end(JSON.stringify({ session_id: 'headless-1', hook_event_name: 'SessionStart' }));
+  assert.equal(await new Promise((r) => c.on('close', r)), 0);
+  assert.ok((await state()).sessions.every((s) => s.id !== 'headless-1'));
+});
+
 test('stop is applied at the next tool call, once', async () => {
   const tool = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'x' } };
   await hook('event', { hook_event_name: 'UserPromptSubmit', prompt: 'lavora' });
@@ -204,7 +213,7 @@ test('stop is applied at the next tool call, once', async () => {
 });
 
 test('the project is the folder where the session was opened, even after a cd', async () => {
-  const c = spawn(path.join(BR, 'hook.sh'), ['event'], { env: { ...env, CLAUDE_PROJECT_DIR: '/x/Città' } });
+  const c = runHook(['event'], { ...env, CLAUDE_PROJECT_DIR: '/x/Città' });
   c.stdin.end(JSON.stringify({ session_id: 'dddddddd-1', cwd: '/x/Città/sub', hook_event_name: 'PostToolUse' }));
   await new Promise((r) => c.on('close', r));
   assert.equal((await state()).sessions.find((s) => s.id === 'dddddddd-1').project, 'Città');
@@ -408,7 +417,7 @@ test('compaction: shown while it lasts, then back to what it was', async () => {
   await ev('SessionEnd', {});
 });
 
-test('install takes over from the copy with the old name', () => {
+test('install takes over from the copy with the old name', { skip: WIN && 'it never ran on Windows' }, () => {
   const home = path.join(HOME, 'renamed'), old = path.join(HOME, "o'ld"), codexHome = path.join(HOME, 'codex-old');
   const oldScript = path.join(old, 'app/hook.sh'), script = path.join(home, 'app/hook.sh');
   fs.mkdirSync(path.join(old, 'app'), { recursive: true }); fs.mkdirSync(home); fs.mkdirSync(codexHome);
@@ -548,7 +557,7 @@ test('Codex: read only open files under CODEX_HOME, including paginated rollouts
   assert.deepEqual([...openThreads(files.join('\n'), env.CODEX_HOME)], [[live, 22], [other, 33]]);
 });
 
-test('Codex: on restart discover live sessions, merge hooks and remove closed sessions', async () => {
+test('Codex: on restart discover live sessions, merge hooks and remove closed sessions', { skip: WIN && 'needs lsof' }, async () => {
   const db = new DatabaseSync(path.join(env.CODEX_HOME, 'state_5.sqlite'));
   db.exec('CREATE TABLE threads(id TEXT, cwd TEXT, name TEXT, title TEXT, updated_at INTEGER, archived INTEGER, agent_role TEXT, source TEXT)');
   const add = db.prepare("INSERT INTO threads VALUES(?, '/x/demo', ?, 'first message', 100, 0, NULL, 'vscode')");
@@ -591,7 +600,7 @@ test('Codex: once disconnected its sessions go away, and stay away', async () =>
 });
 
 test('without a bridge the hooks stay silent', async () => {
-  const c = spawn(path.join(BR, 'hook.sh'), ['decide'], { env: { ...env, SUDOCLOCK_HOME: '/nonexistent' } });
+  const c = runHook(['decide'], { ...env, SUDOCLOCK_HOME: '/nonexistent' });
   let out = ''; c.stdout.on('data', (d) => (out += d)); c.stderr.on('data', (d) => (out += d));
   c.stdin.end('{}');
   assert.equal(await new Promise((r) => c.on('close', r)), 0);

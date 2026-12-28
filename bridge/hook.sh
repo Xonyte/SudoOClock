@@ -27,6 +27,7 @@ case "$1" in
     ;;
   wait) # asyncRewake: exit 2 hands the text on stderr to Claude, even when it is idle
     INPUT=$(cat)
+    [ "${CLAUDE_CODE_ENTRYPOINT:-}" = sdk-cli ] && exit 0 # claude -p would not go on, nor end, before this hook does
     FAILS=0
     ID="$$-$(date +%s)"
     while kill -0 "$AGENT_PID" 2>/dev/null; do

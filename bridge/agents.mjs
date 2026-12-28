@@ -5,17 +5,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { CODEX, listHooks } from './codex.mjs';
+import { WIN, programs, realpath } from './windows.mjs';
 
 const HOME = os.homedir();
 const DIR = process.env.SUDOCLOCK_HOME || path.join(HOME, '.sudoclock');
-export const SCRIPT = path.join(DIR, 'app', 'hook.sh');
+export const SCRIPT = path.join(DIR, 'app', WIN ? 'hook.mjs' : 'hook.sh');
 const OFF = path.join(DIR, 'agents-off.json'); // disconnected on purpose: sessions already open still run our hooks
 // Until 1.6 the app had another name. Installing takes over from that copy; nothing else uses it.
 export const OLD = process.env.SUDOCLOCK_OLD || (process.env.SUDOCLOCK_HOME ? '' : path.join(HOME, '.claudewatch'));
 const OLD_SCRIPT = OLD && path.join(OLD, 'app', 'hook.sh');
 
 function claudeHooks(script) {
-  const h = (mode, extra = {}) => ({ type: 'command', command: script, args: [mode], timeout: 5, ...extra });
+  const h = (mode, extra = {}) => ({ type: 'command', ...(WIN ? { command: 'node', args: [script, mode] } : { command: script, args: [mode] }), timeout: 5, ...extra });
   const event = h('event');
   const wait = h('wait', { asyncRewake: true, timeout: 604800 });
   const group = (...hooks) => [{ hooks }];
@@ -38,7 +39,7 @@ function claudeHooks(script) {
 }
 
 // Codex trusts each hook by its exact definition: any change here makes its user review them again.
-const quote = (script) => `'${script.replaceAll("'", "'\\''")}'`;
+const quote = (script) => (WIN ? `node "${script}"` : `'${script.replaceAll("'", "'\\''")}'`);
 function codexHooks(script) {
   const h = (mode, extra = {}) => [{ hooks: [{ type: 'command', command: `${quote(script)} ${mode} codex`, timeout: 5, ...extra }] }];
   return {
@@ -68,11 +69,11 @@ export const AGENTS = {
 export function findAgent(id) {
   const { bin, env } = AGENTS[id];
   if (process.env[env]) return process.env[env];
-  const dirs = [path.join(HOME, '.local/bin'), ...(process.env.PATH || '').split(path.delimiter), '/opt/homebrew/bin', '/usr/local/bin', path.join(HOME, '.npm-global/bin')];
-  return dirs.filter(Boolean).map((d) => path.join(d, bin)).find((f) => { try { fs.accessSync(f, fs.constants.X_OK); return true; } catch { return false; } }) || null;
+  const dirs = [path.join(HOME, '.local/bin'), ...(process.env.PATH || '').split(path.delimiter), '/opt/homebrew/bin', '/usr/local/bin', path.join(HOME, '.npm-global/bin'), WIN && path.join(HOME, 'AppData/Roaming/npm')];
+  return dirs.filter(Boolean).flatMap((d) => programs(bin).map((f) => path.join(d, f))).find((f) => { try { fs.accessSync(f, fs.constants.X_OK); return true; } catch { return false; } }) || null;
 }
 
-const runs = (x, script) => !!script && (x.command === script || !!x.command?.startsWith(quote(script) + ' '));
+const runs = (x, script) => !!script && (x.command === script || (WIN && x.command === 'node' && x.args?.[0] === script) || !!x.command?.startsWith(quote(script) + ' '));
 const ours = (x, script) => runs(x, script) || runs(x, OLD_SCRIPT);
 const strip = (groups, script) => groups
   .map((g) => (g.hooks?.some((x) => ours(x, script)) ? { ...g, hooks: g.hooks.filter((x) => !ours(x, script)) } : g))
@@ -175,16 +176,17 @@ const claudeProjects = () => {
   // Only folders already trusted in Claude Code, most recently used first.
   const known = JSON.parse(fs.readFileSync(path.join(HOME, '.claude.json'), 'utf8')).projects || {};
   const trusted = (p) => known[p]?.hasTrustDialogAccepted || (path.dirname(p) !== p && trusted(path.dirname(p)));
-  return Object.keys(known).filter((p) => !p.includes('/.claude/worktrees/') && trusted(p)).map((p) => {
+  return Object.keys(known).filter((p) => !p.replaceAll('\\', '/').includes('/.claude/worktrees/') && trusted(p)).map((p) => {
     fs.statSync(p, { throwIfNoEntry: false }) || (p = null);
-    return p && { path: p, used: fs.statSync(path.join(HOME, '.claude/projects', p.replace(/[^a-zA-Z0-9]/g, '-')), { throwIfNoEntry: false })?.mtimeMs };
+    return p && { path: WIN ? realpath(p) : p, used: fs.statSync(path.join(HOME, '.claude/projects', p.replace(/[^a-zA-Z0-9]/g, '-')), { throwIfNoEntry: false })?.mtimeMs };
   });
 };
 export function trustedProjects(id) {
   if (id !== 'claude') return [];
   try {
     return claudeProjects()
-      .filter((p) => p?.used && p.path !== HOME).sort((a, b) => b.used - a.used).slice(0, 15)
+      .filter((p) => p?.used && p.path !== HOME).sort((a, b) => b.used - a.used)
+      .filter((p, i, all) => all.findIndex((o) => o.path === p.path) === i).slice(0, 15) // Windows: C:/ and c:/ are the same
       .map((p) => ({ path: p.path, name: path.basename(p.path) }));
   } catch { return []; }
 }

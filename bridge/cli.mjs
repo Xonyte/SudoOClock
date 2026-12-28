@@ -8,11 +8,12 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { AGENTS, OLD, SCRIPT, connect, isConnected, isOff, keepOldChoices, listAgents, removeHooks, wasConnected } from './agents.mjs';
 import { local } from './text.mjs';
+import { socketIn } from './windows.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DIR = process.env.SUDOCLOCK_HOME || path.join(os.homedir(), '.sudoclock');
 const APP = path.join(DIR, 'app');
-const SOCK = path.join(DIR, 'hook.sock');
+const SOCK = socketIn(DIR);
 const OFF = path.join(DIR, 'off');
 
 const call = (p, timeout = 3000, socketPath = SOCK) => new Promise((ok, bad) => {
@@ -30,8 +31,8 @@ async function start() {
   const logFile = path.join(DIR, 'bridge.log');
   try { if (fs.statSync(logFile).size > 1e6) fs.renameSync(logFile, logFile + '.old'); } catch {}
   const out = fs.openSync(logFile, 'a', 0o600);
-  spawn(process.execPath, [path.join(HERE, 'server.mjs')], { detached: true, stdio: ['ignore', out, out], cwd: os.homedir() }).unref();
-  for (let i = 0; i < 40; i++) {
+  spawn(process.execPath, [path.join(HERE, 'server.mjs')], { detached: true, stdio: ['ignore', out, out], cwd: os.homedir(), windowsHide: true }).unref();
+  for (let i = 0; i < 100; i++) {
     await sleep(100);
     if (await alive()) return true;
   }
@@ -41,7 +42,7 @@ async function start() {
 async function halt() {
   if (!(await alive())) return;
   await call('/ctl/stop').catch(() => {});
-  for (let i = 0; i < 20 && fs.existsSync(SOCK); i++) await sleep(100);
+  for (let i = 0; i < 20 && await alive(); i++) await sleep(100);
   await sleep(200);
 }
 
@@ -77,7 +78,7 @@ const commands = {
     const old = await retireOld();
     if (old) keepOldChoices();
     if (path.resolve(HERE) !== path.resolve(APP)) {
-      for (const f of ['cli.mjs', 'server.mjs', 'agents.mjs', 'codex.mjs', 'text.mjs', 'hook.sh']) fs.copyFileSync(path.join(HERE, f), path.join(APP, f));
+      for (const f of ['cli.mjs', 'server.mjs', 'agents.mjs', 'codex.mjs', 'text.mjs', 'windows.mjs', 'hook.sh', 'hook.mjs']) fs.copyFileSync(path.join(HERE, f), path.join(APP, f));
     }
     fs.chmodSync(SCRIPT, 0o755);
     // Claude Code from the start, unless it was disconnected; the others once they have been connected.

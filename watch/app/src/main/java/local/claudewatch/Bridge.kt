@@ -12,6 +12,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.PowerManager
+import androidx.annotation.StringRes
 import androidx.core.content.edit
 import java.io.IOException
 import java.net.Inet4Address
@@ -109,6 +110,9 @@ object Bridge {
         _state.value = UiState(paired = prefs.contains("token"), host = prefs.getString("name", "")!!)
     }
 
+    /** For code outside the screens, which use stringResource. */
+    fun text(@StringRes id: Int, vararg args: Any): String = context.getString(id, *args)
+
     fun canReachLan() = Build.VERSION.SDK_INT < 37 ||
         context.checkSelfPermission(LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
 
@@ -168,7 +172,7 @@ object Bridge {
                 apply(json)
             } catch (e: IOException) {
                 currentCoroutineContext().ensureActive()
-                if (e is BridgeError && e.code == 401) { forget("Orologio scollegato dal computer"); continue }
+                if (e is BridgeError && e.code == 401) { forget(text(R.string.unpaired_by_computer)); continue }
                 rev = 0
                 failures++
                 awake.acquire(30_000)
@@ -194,7 +198,7 @@ object Bridge {
         awaitCancellation() // the alarm calls retry()
     }
 
-    private fun fail(e: Exception) = _state.update { it.copy(connected = false, error = e.message ?: "Errore di rete") }
+    private fun fail(e: Exception) = _state.update { it.copy(connected = false, error = e.message ?: text(R.string.network_error)) }
 
     /** The watch may be on Bluetooth only, or the computer may have a new address. */
     private suspend fun recover(failures: Int) {
@@ -310,9 +314,9 @@ object Bridge {
     private fun factory(pin: String) = paired?.takeIf { it.first == pin }?.second ?: trusting { it == pin }.also { paired = pin to it }
 
     private fun call(method: String, path: String, body: JSONObject?, timeout: Int, onOpen: (HttpsURLConnection) -> Unit = {}): JSONObject {
-        val pin = prefs.getString("pin", null) ?: throw BridgeError(0, "Orologio non associato")
+        val pin = prefs.getString("pin", null) ?: throw BridgeError(0, text(R.string.not_paired))
         val auth = token ?: prefs.getString("token", null)?.let(Vault::open)?.also { token = it }
-            ?: throw BridgeError(401, "Orologio non associato")
+            ?: throw BridgeError(401, text(R.string.not_paired))
         return exchange(prefs.getString("host", "")!!, prefs.getInt("port", DEFAULT_PORT), auth,
             factory(pin), method, path, body, timeout, onOpen)
     }
@@ -331,15 +335,16 @@ object Bridge {
             c.readTimeout = timeout
             c.instanceFollowRedirects = false
             onOpen(c)
+            c.setRequestProperty("Accept-Language", text(R.string.language))
             if (token != null) c.setRequestProperty("Authorization", "Bearer $token")
             if (body != null) {
                 c.doOutput = true
                 c.outputStream.use { it.write(body.toString().toByteArray()) }
             }
             val code = c.responseCode
-            val text = (if (code < 400) c.inputStream else c.errorStream)?.use { it.readBytes().decodeToString() } ?: "{}"
-            val json = try { JSONObject(text) } catch (_: Exception) { throw IOException("Risposta non valida") }
-            if (code >= 400) throw BridgeError(code, json.optString("error", "Errore $code"))
+            val answer = (if (code < 400) c.inputStream else c.errorStream)?.use { it.readBytes().decodeToString() } ?: "{}"
+            val json = try { JSONObject(answer) } catch (_: Exception) { throw IOException(text(R.string.bad_response)) }
+            if (code >= 400) throw BridgeError(code, json.optString("error", text(R.string.error_code, code)))
             return json // read to the end and not closed: the next request goes over the same connection
         } catch (e: IOException) {
             if (e !is BridgeError) c.disconnect()
@@ -352,7 +357,7 @@ object Bridge {
         override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = throw CertificateException()
         override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
             val print = sha256(chain[0].encoded)
-            if (!accept(print)) throw CertificateException("Il certificato del computer è cambiato")
+            if (!accept(print)) throw CertificateException(text(R.string.certificate_changed))
         }
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
     }

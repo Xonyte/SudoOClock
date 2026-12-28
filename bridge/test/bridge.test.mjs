@@ -9,19 +9,20 @@ import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { hooksConfig, withoutOurs } from '../cli.mjs';
+import { LANGUAGES } from '../text.mjs';
 
 const BR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-'));
-const env = { ...process.env, CLAUDEWATCH_HOME: HOME, CLAUDEWATCH_PORT: '18787', CLAUDEWATCH_NO_MDNS: '1',
+const env = { ...process.env, CLAUDEWATCH_HOME: HOME, CLAUDEWATCH_PORT: '18787', CLAUDEWATCH_NO_MDNS: '1', CLAUDEWATCH_LANG: 'en',
   CLAUDEWATCH_SETTINGS: path.join(HOME, 'settings.json'), CLAUDEWATCH_NOTIFY_DELAY: '500', CLAUDE_CODE_ENTRYPOINT: 'cli', CLAUDE_PROJECT_DIR: '' };
 env.CLAUDEWATCH_ASK = path.join(HOME, 'ask.sh'); // stands in for the dialog on the screen
 fs.writeFileSync(env.CLAUDEWATCH_ASK, `#!/bin/sh\nprintf '%s' "$1" > "${HOME}/asked"\ncat "${HOME}/reply"\n`, { mode: 0o755 });
 const SID = 'aaaaaaaa-1';
 let token;
 
-const api = (method, p, body, tok = token) => new Promise((ok, bad) => {
+const api = (method, p, body, tok = token, lang = '') => new Promise((ok, bad) => {
   const r = https.request({ host: '127.0.0.1', port: 18787, path: p, method, rejectUnauthorized: false, agent: false,
-    headers: tok ? { Authorization: `Bearer ${tok}` } : {} }, (res) => {
+    headers: { ...(tok && { Authorization: `Bearer ${tok}` }), ...(lang && { 'Accept-Language': lang }) } }, (res) => {
     let d = ''; res.on('data', (c) => (d += c)); res.on('end', () => ok({ code: res.statusCode, body: JSON.parse(d) }));
   });
   r.on('error', bad); r.end(body && JSON.stringify(body));
@@ -69,7 +70,7 @@ test('pairing by consent: one click, same number on both sides, a refusal blocks
   cli('pair');
   assert.equal((await api('POST', '/pair', body)).code, 501, 'a code on the screen wins');
   cli('unpair'); cli('stop'); cli('start');
-  reply('Collega');
+  reply('Connect');
   const ok = await api('POST', '/pair', body);
   assert.equal(ok.code, 200);
   token = ok.body.token;
@@ -79,9 +80,9 @@ test('pairing by consent: one click, same number on both sides, a refusal blocks
   const asked = fs.readFileSync(path.join(HOME, 'asked'), 'utf8');
   assert.ok(asked.includes(`${n.slice(0, 3)} ${n.slice(3)}`));
   assert.ok(!/[<>"]/.test(asked));
-  reply('Rifiuta');
+  reply('Decline');
   assert.equal((await api('POST', '/pair', body)).code, 403);
-  reply('Collega');
+  reply('Connect');
   assert.equal((await api('POST', '/pair', body)).code, 429);
 });
 
@@ -237,6 +238,50 @@ test('settings: other hooks survive install and uninstall', () => {
   const merged = { ...other };
   for (const [k, v] of Object.entries(hooksConfig('/s.sh'))) merged[k] = [...(merged[k] || []), ...v];
   assert.deepEqual(withoutOurs(merged, '/s.sh'), other);
+});
+
+test('the watch gets its own language, the computer keeps the system one', async () => {
+  const inLang = async (lang) => (await api('GET', '/state?rev=0', null, token, lang)).body;
+  await hook('event', { hook_event_name: 'UserPromptSubmit', prompt: 'x' });
+  assert.equal((await inLang('it')).sessions[0].activity, 'Sta pensando…');
+  assert.equal((await inLang('en')).sessions[0].activity, 'Thinking…');
+  assert.equal((await inLang('fr')).sessions[0].activity, 'Thinking…');
+  assert.equal((await inLang('')).sessions[0].activity, 'Thinking…', 'no language sent: the system one');
+  const p = ask('Write', { file_path: '/x/demo/a.js', content: 'x'.repeat(5000) });
+  const r = await oneRequest();
+  assert.equal(r.summary, 'Write a.js');
+  assert.match(r.detail, /characters, see the computer\]$/);
+  const it = (await inLang('it')).requests[0];
+  assert.equal(it.summary, 'Scrive a.js');
+  assert.match(it.detail, /caratteri, vedi sul computer\]$/);
+  assert.equal((await api('POST', '/answer', { id: 'x' }, token, 'it')).body.error, 'Già gestita sul computer');
+  assert.equal((await api('POST', '/answer', { id: 'x' }, token, 'en')).body.error, 'Already handled on the computer');
+  await api('POST', '/answer', { id: r.id, behavior: 'deny' });
+  await p;
+  await hook('event', { hook_event_name: 'StopFailure', error: 'overloaded' });
+  assert.equal((await inLang('it')).sessions[0].last, 'Errore: overloaded');
+  assert.equal((await inLang('en')).sessions[0].last, 'Error: overloaded');
+});
+
+test('both languages have the same texts, and the code uses only those', () => {
+  const { en, it } = LANGUAGES;
+  assert.deepEqual(Object.keys(en).sort(), Object.keys(it).sort());
+  for (const k of Object.keys(en)) assert.equal(typeof en[k] === 'function' && en[k].length, typeof it[k] === 'function' && it[k].length, k);
+  for (const f of ['server.mjs', 'cli.mjs']) {
+    for (const [, k] of fs.readFileSync(path.join(BR, f), 'utf8').matchAll(/\b(?:msg|local)\('(\w+)'/g)) assert.ok(k in en, `${f}: ${k}`);
+  }
+});
+
+test('install copies every file the bridge needs', () => {
+  const home = path.join(HOME, 'installed');
+  const e = { ...env, CLAUDEWATCH_HOME: home, CLAUDEWATCH_PORT: '18788', CLAUDEWATCH_SETTINGS: path.join(home, 'settings.json') };
+  const run = (cmd) => execFileSync(process.execPath, [path.join(BR, 'cli.mjs'), cmd], { env: e, encoding: 'utf8' });
+  try {
+    assert.match(run('install'), /Bridge running/);
+    assert.match(execFileSync(process.execPath, [path.join(home, 'app/cli.mjs'), 'status'], { env: e, encoding: 'utf8' }), /port 18788/);
+    run('stop');
+    execFileSync(process.execPath, [path.join(home, 'app/cli.mjs'), 'start'], { env: e }); // from the copy, as the hooks do
+  } finally { run('stop'); }
 });
 
 test('without a bridge the hooks stay silent', async () => {

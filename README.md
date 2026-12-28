@@ -15,8 +15,8 @@ From the watch you can:
 - see what Claude is doing on the watch face, even with the app closed
 - get an alert when Claude needs you or is done: the screen lights up right on the request
 
-> **Language:** the app, the dialog on the computer and the command output are currently in Italian only. The labels
-> you need are quoted below, and there is a [glossary](#italian-labels).
+Available in English and Italian: the app follows the language of the watch, while the dialog and the commands on the
+computer follow the language of the system.
 
 ## Requirements
 
@@ -102,13 +102,13 @@ The app is not on the Play Store, so you install it from the computer over Wi-Fi
 1. Open **Sudo O'Clock** on the watch. If it asks for access to nearby devices, allow it: that is how it reaches your
    computer.
 2. The watch finds the computer by itself, and a dialog appears on the computer. If **both screens show the same number**,
-   click **Collega** (*Connect*). If they differ, click **Rifiuta** (*Refuse*).
-3. Allow notifications on the watch to turn on **Avvisi** (*Alerts*).
+   click **Connect**. If they differ, click **Decline**.
+3. Allow notifications on the watch to turn on **Alerts**.
 
 That's it. From now on, just open Claude Code and the session shows up on the watch.
 
 If the computer has no screen, run `./sudoclock pair` and enter the code on the watch. If the computer is not found, tap
-**Scrivi l'indirizzo** (*Enter the address*).
+**Enter address**.
 
 ## Commands
 
@@ -134,9 +134,9 @@ the certificate, the linked watches and the settings backups.
 ## Good to know
 
 - Only sessions opened after the installation show up.
-- The watch follows one computer at a time. To switch, tap **Scollega dal computer** (*Unlink from the computer*).
+- The watch follows one computer at a time. To switch, tap **Unlink computer**.
 - The computer must be awake and on the same Wi-Fi network as the watch.
-- **Ferma** (*Stop*) takes effect at Claude's next action: it does not interrupt a command that is already running.
+- **Stop** takes effect at Claude's next action: it does not interrupt a command that is already running.
 - New sessions start in the background (`claude --bg`); list them on the computer with `claude agents`. In Git projects
   they work in a separate worktree.
 - A permission request becomes an alert after 4 seconds, so you have time to answer on the computer. You only get a "done"
@@ -161,28 +161,12 @@ the certificate, the linked watches and the settings backups.
   while linking comes from that certificate, so a different number means something is wrong.
 - The computer listens on port 8787, which requires the watch's token, and on a socket that only your user can open.
 
-## Italian labels
-
-| On screen | Meaning |
-| --- | --- |
-| Collega / Rifiuta | Connect / Refuse |
-| Consenti / Nega | Allow / Deny |
-| Nega e spiega | Deny and explain |
-| Consenti sempre | Always allow |
-| Confermi? / Sì, consenti / Indietro | Are you sure? / Yes, allow / Back |
-| Nuova sessione | New session |
-| Scrivi a Claude | Write to Claude |
-| Ferma | Stop |
-| Avvisi | Alerts |
-| Aspetta te / Al lavoro / Pronto | Waiting for you / Working / Ready |
-| Cerca / Scrivi l'indirizzo | Search / Enter the address |
-| Scollega dal computer | Unlink from the computer |
-
 ## Development
 
 - `bridge/hook.sh`: the Claude Code hook. `PermissionRequest` waits for the watch's answer while the normal prompt stays
   open on the computer. An `asyncRewake` hook stays waiting and wakes the session with your message.
 - `bridge/server.mjs`: the bridge, plain Node.js with no dependencies.
+- `bridge/text.mjs`: the bridge's texts in English and Italian. The app's are in `watch/app/src/main/res/values*/strings.xml`.
 - `watch/`: the watch app, in Kotlin with Compose for Wear OS.
 - The project used to be called ClaudeWatch. Internal identifiers (`local.claudewatch`, `~/.claudewatch`,
   `_claudewatch._tcp`, `CLAUDEWATCH_*`) keep the old name, so that existing installations keep working.

@@ -45,9 +45,9 @@ object Alerts {
 
     fun createChannels(c: Context) {
         c.getSystemService(NotificationManager::class.java).createNotificationChannels(listOf(
-            NotificationChannel(CH_ASK, "Permessi e domande", NotificationManager.IMPORTANCE_HIGH),
-            NotificationChannel(CH_DONE, "Lavoro finito", NotificationManager.IMPORTANCE_HIGH),
-            NotificationChannel(CH_LIVE, "Collegamento al computer", NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel(CH_ASK, c.getString(R.string.channel_ask), NotificationManager.IMPORTANCE_HIGH),
+            NotificationChannel(CH_DONE, c.getString(R.string.channel_done), NotificationManager.IMPORTANCE_HIGH),
+            NotificationChannel(CH_LIVE, c.getString(R.string.channel_live), NotificationManager.IMPORTANCE_LOW),
         ))
     }
 
@@ -110,9 +110,9 @@ object Alerts {
             }
             r.questions.isEmpty() -> {
                 // Risky actions are approved only in the app, where the whole command and a second step are shown.
-                if (r.risky) b.addAction(R.drawable.ic_prompt, "Apri", open(c, EXTRA_REQUEST, r.id))
-                else b.addAction(R.drawable.ic_check, "Consenti", action(c, "allow", r.id))
-                b.addAction(R.drawable.ic_close, "Nega", action(c, "deny", r.id))
+                if (r.risky) b.addAction(R.drawable.ic_prompt, c.getString(R.string.open), open(c, EXTRA_REQUEST, r.id))
+                else b.addAction(R.drawable.ic_check, c.getString(R.string.allow), action(c, "allow", r.id))
+                b.addAction(R.drawable.ic_close, c.getString(R.string.deny), action(c, "deny", r.id))
             }
         }
         return b.build()
@@ -120,15 +120,15 @@ object Alerts {
 
     private fun finished(c: Context, e: Event) = NotificationCompat.Builder(c, CH_DONE)
         .setSmallIcon(R.drawable.ic_prompt).setColor(0xFFE08A5F.toInt())
-        .setContentTitle(if (e.type == "error") "${e.project}: errore" else "${e.project}: finito")
+        .setContentTitle(c.getString(if (e.type == "error") R.string.event_error else R.string.event_done, e.project))
         .setContentText(e.text).setStyle(NotificationCompat.BigTextStyle().bigText(e.text))
         .setContentIntent(open(c, EXTRA_SESSION, e.sessionId)).setFullScreenIntent(open(c, EXTRA_SESSION, e.sessionId), true).setAutoCancel(true)
-        .addAction(NotificationCompat.Action.Builder(R.drawable.ic_mic, "Rispondi", action(c, "reply", e.sessionId, mutable = true))
-            .addRemoteInput(RemoteInput.Builder(EXTRA_TEXT).setLabel("Prossimo messaggio").build()).build())
+        .addAction(NotificationCompat.Action.Builder(R.drawable.ic_mic, c.getString(R.string.reply), action(c, "reply", e.sessionId, mutable = true))
+            .addRemoteInput(RemoteInput.Builder(EXTRA_TEXT).setLabel(c.getString(R.string.reply_hint)).build()).build())
         .build()
 
     fun failed(c: Context, text: String) = NotificationCompat.Builder(c, CH_ASK)
-        .setSmallIcon(R.drawable.ic_prompt).setContentTitle("Non inviato").setContentText(text)
+        .setSmallIcon(R.drawable.ic_prompt).setContentTitle(c.getString(R.string.not_sent)).setContentText(text)
         .setContentIntent(open(c)).setAutoCancel(true).build()
 }
 
@@ -149,7 +149,7 @@ class ActionReceiver : BroadcastReceiver() {
                     "deny" -> Bridge.answer(id, false)
                     "choose" -> {
                         val q = Bridge.state.value.requests.find { it.id == id }?.questions?.firstOrNull()
-                            ?: throw BridgeError(410, "Già gestita sul computer")
+                            ?: throw BridgeError(410, c.getString(R.string.already_handled))
                         Bridge.answer(id, true, answers = mapOf(q.question to extra))
                     }
                     "reply" -> if (!typed.isNullOrBlank()) Bridge.prompt(id, typed)
@@ -157,7 +157,7 @@ class ActionReceiver : BroadcastReceiver() {
                 NotificationManagerCompat.from(c).cancel(tag, 0)
             } catch (e: Exception) {
                 NotificationManagerCompat.from(c).cancel(tag, 0)
-                Alerts.post(c, "failed", Alerts.failed(c, e.message ?: "Errore di rete"))
+                Alerts.post(c, "failed", Alerts.failed(c, e.message ?: c.getString(R.string.network_error)))
             } finally {
                 pending.finish()
             }
@@ -175,7 +175,7 @@ class AlertService : Service() {
         super.onCreate()
         Bridge.init(this)
         Alerts.createChannels(this)
-        ServiceCompat.startForeground(this, LIVE_ID, live("Avvisi attivi"), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        ServiceCompat.startForeground(this, LIVE_ID, live(getString(R.string.alerts_on)), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         running.value = true
         Bridge.acquire()
         job = CoroutineScope(Dispatchers.Default).launch {
@@ -192,9 +192,9 @@ class AlertService : Service() {
     private fun summary(s: UiState): String {
         val top = s.sessions.minByOrNull { when (it.status) { "waiting" -> 0; "busy" -> 1; else -> 2 } }
         return when {
-            !s.connected -> "Computer non raggiungibile"
-            top == null -> "Nessuna sessione"
-            else -> top.project + when (top.status) { "waiting" -> ": aspetta te"; "busy" -> ": al lavoro"; else -> ": pronto" } +
+            !s.connected -> getString(R.string.unreachable)
+            top == null -> getString(R.string.no_session)
+            else -> getString(when (top.status) { "waiting" -> R.string.live_waiting; "busy" -> R.string.live_busy; else -> R.string.live_ready }, top.project) +
                 if (s.sessions.size > 1) " +${s.sessions.size - 1}" else ""
         }
     }

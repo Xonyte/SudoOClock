@@ -6,6 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { local } from './text.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DIR = process.env.CLAUDEWATCH_HOME || path.join(os.homedir(), '.claudewatch');
@@ -89,14 +90,14 @@ async function halt() {
 
 const quiet = process.argv.includes('--quiet');
 const say = (...a) => quiet || console.log(...a);
-const failStart = () => { console.error(`Il bridge non parte. Guarda ${path.join(DIR, 'bridge.log')}`); process.exitCode = 1; };
+const failStart = () => { console.error(local('startFailed', path.join(DIR, 'bridge.log'))); process.exitCode = 1; };
 
 const commands = {
   async install() {
     fs.mkdirSync(APP, { recursive: true, mode: 0o700 });
     await halt();
     if (path.resolve(HERE) !== path.resolve(APP)) {
-      for (const f of ['cli.mjs', 'server.mjs', 'hook.sh']) fs.copyFileSync(path.join(HERE, f), path.join(APP, f));
+      for (const f of ['cli.mjs', 'server.mjs', 'text.mjs', 'hook.sh']) fs.copyFileSync(path.join(HERE, f), path.join(APP, f));
     }
     const script = path.join(APP, 'hook.sh');
     fs.chmodSync(script, 0o755);
@@ -106,9 +107,9 @@ const commands = {
       return { ...c, hooks };
     });
     fs.rmSync(OFF, { force: true });
-    say(`Hook aggiunti a ${SETTINGS}\nCopia di sicurezza: ${backup}`);
+    say(local('hooksAdded', SETTINGS, backup));
     if (!(await start())) return failStart();
-    say("Bridge attivo. Apri Sudo O'Clock sull’orologio e accetta la richiesta che compare qui:\nda lì in poi ogni sessione di Claude Code compare da sola.");
+    say(local('installed'));
   },
   async uninstall() {
     const backup = editSettings((c) => {
@@ -117,40 +118,41 @@ const commands = {
       return Object.keys(hooks).length ? { ...c, hooks } : rest;
     });
     await halt();
-    say(`Hook rimossi (copia di sicurezza: ${backup}).\nPer cancellare anche certificato e associazioni, elimina ${DIR}`);
+    say(local('uninstalled', backup, DIR));
   },
   async start() {
     fs.rmSync(OFF, { force: true });
-    if (await start()) say('Bridge attivo.'); else failStart();
+    if (!(await start())) return failStart();
+    if (!quiet) say(local('running')); // quiet runs at every session start: do not look up the language
   },
   async stop() {
     fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
     fs.writeFileSync(OFF, ''); // keeps SessionStart from bringing it back
     await halt();
-    say('Bridge fermo. "start" per riattivarlo.');
+    say(local('paused'));
   },
   async pair() {
     if (!(await start())) return failStart();
     const p = JSON.parse(await call('/ctl/pair'));
-    const at = p.ips.map((i) => (p.port === 8787 ? i : `${i}:${p.port}`)).join('  oppure  ') || 'nessuna rete';
-    say(`\n   Codice:     ${p.code.slice(0, 3)} ${p.code.slice(3)}   (vale 5 minuti)\n   Indirizzo:  ${at}\n`);
+    const at = p.ips.map((i) => (p.port === 8787 ? i : `${i}:${p.port}`)).join(`  ${local('or')}  `) || local('noNetwork');
+    say(local('pairCode', `${p.code.slice(0, 3)} ${p.code.slice(3)}`, at));
   },
   async unpair() {
     if (!(await start())) return failStart();
     await call('/ctl/unpair');
-    say('Tutti gli orologi sono stati scollegati.');
+    say(local('unpaired'));
   },
   async status() {
     const s = await alive();
-    if (!s) return say('Bridge fermo.');
-    const seen = s.lastWatchSeen ? `, visto ${Math.round((Date.now() - s.lastWatchSeen) / 1000)}s fa` : '';
-    say(`Bridge attivo (pid ${s.pid}, porta ${s.port})\nOrologi: ${s.watches.join(', ') || 'nessuno'}${seen}`);
-    for (const x of s.sessions) say(` - [${x.status}] ${x.project}: ${x.title || '(nessun prompt)'}`);
+    if (!s) return say(local('notRunning'));
+    const seen = s.lastWatchSeen ? local('seen', Math.round((Date.now() - s.lastWatchSeen) / 1000)) : '';
+    say(local('status', s.pid, s.port, s.watches.join(', '), seen));
+    for (const x of s.sessions) say(` - [${x.status}] ${x.project}: ${x.title || local('noPrompt')}`);
   },
 };
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const run = commands[process.argv[2]];
   if (run) await run();
-  else { console.log('Uso: sudoclock install | pair | status | start | stop | unpair | uninstall'); process.exitCode = 1; }
+  else { console.log(local('usage')); process.exitCode = 1; }
 }

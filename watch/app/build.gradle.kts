@@ -10,8 +10,8 @@ android {
         applicationId = "local.claudewatch"
         minSdk = 30 // Wear OS 3
         targetSdk = 37 // required by Wear Widgets
-        versionCode = 5
-        versionName = "1.4"
+        versionCode = 6
+        versionName = "1.5"
     }
     buildTypes {
         release {

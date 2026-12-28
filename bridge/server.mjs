@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile, execFileSync } from 'node:child_process';
+import { isMsg, local, msg, render, requestLang, systemLang } from './text.mjs';
 
 const DIR = process.env.CLAUDEWATCH_HOME || path.join(os.homedir(), '.claudewatch');
 const PORT = Number(process.env.CLAUDEWATCH_PORT || 8787);
@@ -40,13 +41,15 @@ try { tokens = JSON.parse(fs.readFileSync(TOKENS, 'utf8')); } catch {}
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const clip = (s, n) => {
-  s = String(s ?? '').trim();
-  return s.length > n ? `${s.slice(0, n)}\n… [+${s.length - n} caratteri, vedi sul computer]` : s;
+  if (isMsg(s) && s.key !== 'clipped') return s;
+  const [text, more] = isMsg(s) ? s.args : [String(s ?? '').trim(), 0];
+  return text.length > n ? msg('clipped', text.slice(0, n), more + text.length - n) : isMsg(s) ? s : text;
 };
 // The watch shows plain text: drop the Markdown marks, keep the words.
 const plain = (s) => String(s ?? '').replace(/^```.*$/gm, '').replace(/^#{1,6} /gm, '').replace(/^(\s*)[-*] /gm, '$1• ')
   .replace(/\*\*|`/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/\n{3,}/g, '\n\n');
 const oneLine = (s, n) => {
+  if (isMsg(s)) return s;
   s = String(s ?? '').replace(/\s+/g, ' ').trim();
   return s.length > n ? s.slice(0, n - 1) + '…' : s;
 };
@@ -108,15 +111,15 @@ function describe(tool, i = {}) {
     case 'Bash': case 'PowerShell': case 'Monitor':
       return { summary: i.description || oneLine(i.command, 80), detail: i.command || '' };
     case 'Edit':
-      return { summary: `Modifica ${path.basename(i.file_path || '')}`, detail: `${i.file_path}\n\n- ${i.old_string}\n\n+ ${i.new_string}` };
+      return { summary: msg('edits', path.basename(i.file_path || '')), detail: `${i.file_path}\n\n- ${i.old_string}\n\n+ ${i.new_string}` };
     case 'Write':
-      return { summary: `Scrive ${path.basename(i.file_path || '')}`, detail: `${i.file_path}\n\n${i.content}` };
+      return { summary: msg('writes', path.basename(i.file_path || '')), detail: `${i.file_path}\n\n${i.content}` };
     case 'Read':
-      return { summary: `Legge ${path.basename(i.file_path || '')}`, detail: i.file_path || '' };
-    case 'WebFetch': return { summary: 'Apre una pagina web', detail: i.url || '' };
-    case 'WebSearch': return { summary: 'Cerca sul web', detail: i.query || '' };
-    case 'ExitPlanMode': return { summary: 'Piano da approvare', detail: i.plan || '' };
-    case 'AskUserQuestion': return { summary: i.questions?.[0]?.question || 'Domanda', detail: '' };
+      return { summary: msg('reads', path.basename(i.file_path || '')), detail: i.file_path || '' };
+    case 'WebFetch': return { summary: msg('opensPage'), detail: i.url || '' };
+    case 'WebSearch': return { summary: msg('searches'), detail: i.query || '' };
+    case 'ExitPlanMode': return { summary: msg('plan'), detail: i.plan || '' };
+    case 'AskUserQuestion': return { summary: i.questions?.[0]?.question || msg('question'), detail: '' };
     default: return { summary: tool, detail: JSON.stringify(i, null, 1) };
   }
 }
@@ -144,24 +147,24 @@ function isRisky(tool, input, cwd, detail) {
 }
 
 const describeRule = (u) => u.type === 'addDirectories'
-  ? `accesso a ${(u.directories || []).join(', ')}`
+  ? msg('accessTo', (u.directories || []).join(', '))
   : (u.rules || []).map((r) => (r.ruleContent ? `${r.toolName}(${r.ruleContent})` : r.toolName)).join(', ');
 
 function answerRequest(b) {
   const r = requests.get(b.id);
-  if (!r) return [410, { error: 'Già gestita sul computer' }];
+  if (!r) return [410, { error: msg('handled') }];
   if (b.behavior === 'deny') {
     finish(r, decision({ behavior: 'deny', message: b.message ? `The user denied this from their watch and said: ${b.message}` : 'The user denied this from their watch.' }));
     return [200, { ok: true }];
   }
-  if (b.behavior !== 'allow') return [400, { error: 'behavior non valido' }];
-  if ((r.risky || b.always) && b.confirmed !== true) return [428, { error: 'Serve una conferma: apri la richiesta nell’app' }];
+  if (b.behavior !== 'allow') return [400, { error: msg('badRequest') }];
+  if ((r.risky || b.always) && b.confirmed !== true) return [428, { error: msg('needsConfirm') }];
   const d = { behavior: 'allow' };
   if (r.tool === 'AskUserQuestion') {
     const answers = {};
     for (const q of r.input.questions || []) {
       const a = b.answers?.[q.question];
-      if (typeof a !== 'string' || !a) return [400, { error: 'Manca una risposta' }];
+      if (typeof a !== 'string' || !a) return [400, { error: msg('missingAnswer') }];
       answers[q.question] = a;
     }
     d.updatedInput = { ...r.input, answers };
@@ -186,7 +189,7 @@ function onEvent(input, req) {
         s.fromWatch = p.trim() === started.get(s.id.slice(0, 8));
         s.title = oneLine(p, 90);
       }
-      s.status = 'busy'; s.activity = 'Sta pensando…'; s.turnStart = Date.now(); s.stop = false;
+      s.status = 'busy'; s.activity = msg('thinking'); s.turnStart = Date.now(); s.stop = false;
       withdraw(mine);
       break;
     }
@@ -207,7 +210,7 @@ function onEvent(input, req) {
       withdraw(mine);
       s.status = 'idle'; s.activity = ''; s.stop = false;
       if (input.last_assistant_message) s.last = clip(plain(input.last_assistant_message), 3000);
-      if (failed) s.last = clip(input.last_assistant_message || `Errore: ${input.error || 'API'}`, 3000);
+      if (failed) s.last = clip(input.last_assistant_message || msg('failed', input.error || 'API'), 3000);
       if (input.hook_event_name !== 'Interrupt' && (long || s.fromWatch) && !s.queue.length) {
         pushEvent(failed ? 'error' : 'done', s, s.last);
       }
@@ -218,9 +221,9 @@ function onEvent(input, req) {
   }
   changed();
   if (s.stop && ['PreToolUse', 'PostToolUse', 'PostToolUseFailure'].includes(input.hook_event_name)) {
-    s.stop = false; s.status = 'idle'; s.activity = ''; s.last = 'Fermato dall’orologio.';
+    s.stop = false; s.status = 'idle'; s.activity = ''; s.last = msg('stopped');
     changed();
-    return JSON.stringify({ continue: false, stopReason: "Fermato dall’orologio (Sudo O'Clock)" });
+    return JSON.stringify({ continue: false, stopReason: local('stopReason') });
   }
   return '';
 }
@@ -277,7 +280,7 @@ function flush(s) {
   const text = s.queue.splice(0).join('\n\n');
   s.retired.add(s.waiterId);
   s.waiterId = null;
-  s.status = 'busy'; s.activity = 'Ha ricevuto il messaggio'; s.turnStart ||= Date.now();
+  s.status = 'busy'; s.activity = msg('gotMessage'); s.turnStart ||= Date.now();
   s.waiter('send' + wrap(text));
 }
 
@@ -318,17 +321,18 @@ const watchSeen = () => (pollers.size ? Date.now() : lastWatchSeen);
 const visible = (quiet) => [...requests.values()].filter((r) => !quiet || r.notify);
 const statusOf = (s, quiet) => (visible(quiet).some((r) => r.sessionId === s.id) ? 'waiting' : s.status);
 
-function snapshot(quiet = false) {
+function snapshot(quiet = false, lang = systemLang()) {
+  const t = (v) => render(v, lang);
   return {
-    rev, seq, host: HOST, events,
+    rev, seq, host: HOST, events: events.map((e) => ({ ...e, text: t(e.text) })),
     sessions: [...sessions.values()].sort((a, b) => b.updated - a.updated).map((s) => ({
-      id: s.id, project: s.project, title: s.title, last: s.last, activity: s.activity,
+      id: s.id, project: s.project, title: s.title, last: t(s.last), activity: t(s.activity),
       status: statusOf(s, quiet), stopping: s.stop, queued: s.queue.length,
       reachable: !!s.waiter || Date.now() - (s.waiterSeen || 0) < 5000,
     })),
     requests: visible(quiet).map((r) => ({
-      id: r.id, sessionId: r.sessionId, project: r.project, tool: r.tool, summary: r.summary, detail: r.detail,
-      notify: r.notify, risky: r.risky, always: r.always ? describeRule(r.always) : '',
+      id: r.id, sessionId: r.sessionId, project: r.project, tool: r.tool, summary: t(r.summary), detail: t(r.detail),
+      notify: r.notify, risky: r.risky, always: r.always ? t(describeRule(r.always)) : '',
       questions: r.tool === 'AskUserQuestion' ? (r.input.questions || []).map((q) => ({
         question: q.question, multi: !!q.multiSelect,
         options: (q.options || []).map((o) => ({ label: o.label, description: o.description || '' })) })) : [],
@@ -341,7 +345,7 @@ function longPoll(req, res, url) {
   const known = Number(url.searchParams.get('rev'));
   let timer;
   const stop = () => { clearTimeout(timer); pollers.delete(poller); };
-  const send = () => { stop(); lastWatchSeen = Date.now(); json(res, 200, snapshot(quiet)); };
+  const send = () => { stop(); lastWatchSeen = Date.now(); json(res, 200, snapshot(quiet, requestLang(req))); };
   // Batch bursts of tool events, so the watch radio is not woken for each one.
   const poller = { quiet, wake: () => { stop(); timer = setTimeout(send, 150); } };
   if (known > rev || known < (quiet ? quietRev : rev)) return send();
@@ -358,7 +362,7 @@ function findClaude() {
 function startSession(b, res) {
   const text = String(b.text || '').trim();
   const project = trustedProjects().find((p) => p.path === b.path);
-  if (!text || !project) return json(res, 400, { error: 'Progetto o testo non valido' });
+  if (!text || !project) return json(res, 400, { error: msg('badProject') });
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^CLAUDE(CODE|_CODE|_EFFORT|_PROJECT)/.test(k)));
   const extra = process.env.CLAUDEWATCH_CLAUDE_ARGS ? JSON.parse(process.env.CLAUDEWATCH_CLAUDE_ARGS) : [];
   // execFile: no shell. "--" keeps dictated text from being read as a flag.
@@ -377,13 +381,13 @@ const adopt = (s, text) => { s.fromWatch = true; s.title = oneLine(text, 90); ch
 
 function sessionAction(b, action) {
   const s = sessions.get(b.sessionId);
-  if (!s) return [404, { error: 'Sessione chiusa' }];
+  if (!s) return [404, { error: msg('sessionClosed') }];
   return action(s);
 }
 
 const promptSession = (b) => sessionAction(b, (s) => {
   const text = String(b.text || '').trim();
-  if (!text) return [400, { error: 'Messaggio vuoto' }];
+  if (!text) return [400, { error: msg('emptyMessage') }];
   s.queue.push(text); s.title = oneLine(text, 90); s.fromWatch = true;
   flush(s); changed();
   return [200, { ok: true, queued: s.queue.length > 0 }];
@@ -406,17 +410,18 @@ const ASK_SECONDS = 60;
 let asking = false;
 let askAgainAt = 0; // anyone on the network can ask: do not let them flood the screen
 function dialog(message) { // [command, args, how to read its outcome], or null when there is no screen to ask on
-  if (process.env.CLAUDEWATCH_ASK) return [process.env.CLAUDEWATCH_ASK, [message], (code, out) => (code ? null : out.trim() === 'Collega')];
+  const yes = local('connect'), no = local('decline');
+  if (process.env.CLAUDEWATCH_ASK) return [process.env.CLAUDEWATCH_ASK, [message], (code, out) => (code ? null : out.trim() === yes)];
   if (process.platform === 'darwin') {
-    return ['/usr/bin/osascript', ['-e', `on run {m}
+    return ['/usr/bin/osascript', ['-e', `on run {m, okLabel, noLabel}
       beep
-      set r to display dialog m with title "Sudo O'Clock" buttons {"Rifiuta", "Collega"} default button "Rifiuta" with icon note giving up after ${ASK_SECONDS}
+      set r to display dialog m with title "Sudo O'Clock" buttons {noLabel, okLabel} default button noLabel with icon note giving up after ${ASK_SECONDS}
       if gave up of r then return "timeout"
       return button returned of r
-    end run`, message], (code, out) => (code ? null : out.trim() === 'timeout' ? undefined : out.trim() === 'Collega')];
+    end run`, message, yes, no], (code, out) => (code ? null : out.trim() === 'timeout' ? undefined : out.trim() === yes)];
   }
   if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) return null;
-  return ['zenity', ['--question', "--title=Sudo O'Clock", '--ok-label=Collega', '--cancel-label=Rifiuta', `--timeout=${ASK_SECONDS}`, `--text=${message}`],
+  return ['zenity', ['--question', "--title=Sudo O'Clock", `--ok-label=${yes}`, `--cancel-label=${no}`, `--timeout=${ASK_SECONDS}`, `--text=${message}`],
     (code) => (code === 0 ? true : code === 1 ? false : code === 5 ? undefined : null)];
 }
 function ask(message, res) { // true, false, undefined (no answer) or null (cannot ask)
@@ -429,19 +434,19 @@ function ask(message, res) { // true, false, undefined (no answer) or null (cann
 }
 async function pairByConsent(b, res) {
   const nonce = String(b.nonce || '');
-  if (!/^[\w-]{16,64}$/.test(nonce)) return [400, { error: 'Aggiorna l’app sull’orologio' }];
-  if (pairing && Date.now() < pairing.expires) return [501, { error: 'Scrivi il codice mostrato sul computer' }];
-  if (asking) return [429, { error: 'C’è già una richiesta aperta sul computer' }];
-  if (Date.now() < askAgainAt) return [429, { error: 'Aspetta un minuto e riprova' }];
+  if (!/^[\w-]{16,64}$/.test(nonce)) return [400, { error: msg('updateApp') }];
+  if (pairing && Date.now() < pairing.expires) return [501, { error: msg('typeCode') }];
+  if (asking) return [429, { error: msg('alreadyAsking') }];
+  if (Date.now() < askAgainAt) return [429, { error: msg('waitAMinute') }];
   asking = true;
   try {
-    const name = oneLine(String(b.name || '').replace(/[^\p{L}\p{N} ._()-]/gu, ''), 40) || 'Orologio';
+    const name = oneLine(String(b.name || '').replace(/[^\p{L}\p{N} ._()-]/gu, ''), 40) || local('watch');
     const n = String(parseInt(sha(`${PIN}:${nonce}`).slice(0, 8), 16) % 1e6).padStart(6, '0');
-    const yes = await ask(`Collegare l’orologio ${name}?\n\nPotrà comandare Claude Code su questo computer. Accetta solo se sull’orologio vedi il numero ${n.slice(0, 3)} ${n.slice(3)}.`, res);
+    const yes = await ask(local('askPair', name, `${n.slice(0, 3)} ${n.slice(3)}`), res);
     if (yes === true) return [200, grant(name)];
-    if (yes === null) return [501, { error: 'Sul computer esegui "sudoclock pair"' }];
+    if (yes === null) return [501, { error: msg('runPair') }];
     askAgainAt = Date.now() + (yes === false ? 60_000 : 5_000);
-    return [403, { error: yes === false ? 'Rifiutato sul computer' : 'Nessuna risposta dal computer' }];
+    return [403, { error: msg(yes === false ? 'refused' : 'noAnswer') }];
   } finally { asking = false; }
 }
 
@@ -454,14 +459,14 @@ function grant(name) {
 }
 
 function pair(b) {
-  if (!pairing || Date.now() > pairing.expires) return [403, { error: 'Esegui "sudoclock pair" sul computer' }];
+  if (!pairing || Date.now() > pairing.expires) return [403, { error: msg('runPair') }];
   const given = Buffer.from(sha(String(b.code || '')));
   if (!crypto.timingSafeEqual(given, Buffer.from(sha(pairing.code)))) {
     if (--pairing.tries <= 0) pairing = null;
-    return [403, { error: 'Codice errato' }];
+    return [403, { error: msg('wrongCode') }];
   }
   pairing = null;
-  return [200, grant(oneLine(b.name, 40) || 'Orologio')];
+  return [200, grant(oneLine(b.name, 40) || local('watch'))];
 }
 const saveTokens = () => fs.writeFileSync(TOKENS, JSON.stringify(tokens, null, 1), { mode: 0o600 });
 
@@ -476,7 +481,7 @@ function authorized(req) {
 function json(res, code, body) {
   if (res.writableEnded || res.destroyed) return;
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(body));
+  res.end(JSON.stringify(body.error ? { ...body, error: render(body.error, res.lang) } : body));
 }
 function readBody(req, limit) {
   return new Promise((ok, bad) => {
@@ -487,8 +492,9 @@ function readBody(req, limit) {
   });
 }
 const safe = (fn) => async (req, res) => {
+  res.lang = requestLang(req);
   try { await fn(req, res, new URL(req.url, 'http://x')); }
-  catch (e) { log('request error', e.message); json(res, 400, { error: 'Richiesta non valida' }); }
+  catch (e) { log('request error', e.message); json(res, 400, { error: msg('badRequest') }); }
 };
 
 const hookServer = http.createServer(safe(async (req, res, url) => {
@@ -530,7 +536,7 @@ const watchServer = https.createServer(identity, safe(async (req, res, url) => {
     const b = await readBody(req, 4096);
     return json(res, ...(b.code ? pair(b) : await pairByConsent(b, res)));
   }
-  if (!authorized(req)) return json(res, 401, { error: 'Orologio non associato' });
+  if (!authorized(req)) return json(res, 401, { error: msg('notPaired') });
   lastWatchSeen = Date.now();
   if (route === 'GET /state') return longPoll(req, res, url);
   if (route === 'GET /projects') return json(res, 200, { projects: trustedProjects() });
@@ -539,7 +545,7 @@ const watchServer = https.createServer(identity, safe(async (req, res, url) => {
   if (route === 'POST /prompt') return json(res, ...promptSession(b));
   if (route === 'POST /stop') return json(res, ...stopSession(b));
   if (route === 'POST /new') return startSession(b, res);
-  json(res, 404, { error: 'Non trovato' });
+  json(res, 404, { error: msg('notFound') });
 }));
 
 let mdns;

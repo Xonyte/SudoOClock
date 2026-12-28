@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -143,10 +144,10 @@ private fun lanAllowed(): Boolean {
     LifecycleResumeEffect(Unit) { allowed = Bridge.canReachLan(); onPauseOrDispose {} } // may change in Settings
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed = it; refused = !it }
     if (!allowed) Page {
-        item { ListHeader { Text("Rete di casa") } }
-        item { Note("Serve il permesso \"dispositivi vicini\" per parlare con il computer.") }
-        if (refused) item { Note("Se non compare la richiesta, attivalo in Impostazioni > App > Sudo O'Clock > Autorizzazioni", Amber) }
-        item { Button(onClick = { ask.launch(LOCAL_NETWORK) }, modifier = Modifier.fillMaxWidth()) { Text("Consenti") } }
+        item { ListHeader { Text(stringResource(R.string.home_network)) } }
+        item { Note(stringResource(R.string.nearby_needed)) }
+        if (refused) item { Note(stringResource(R.string.nearby_settings), Amber) }
+        item { Button(onClick = { ask.launch(LOCAL_NETWORK) }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.allow)) } }
     }
     return allowed
 }
@@ -176,7 +177,7 @@ private fun rememberSender(): (ok: String?, block: suspend CoroutineScope.() -> 
     val context = LocalContext.current
     return { ok, block ->
         scope.launch {
-            val message = try { block(); ok } catch (e: Exception) { e.message ?: "Errore di rete" }
+            val message = try { block(); ok } catch (e: Exception) { e.message ?: Bridge.text(R.string.network_error) }
             if (message != null) Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
         }
     }
@@ -197,11 +198,12 @@ private fun rememberDictation(onText: (String) -> Unit): (String) -> Unit {
 }
 
 private fun statusColor(s: String) = when (s) { "busy" -> Clay; "waiting" -> Amber; else -> Green }
+@Composable
 private fun statusText(s: Session) = when {
-    s.stopping -> "Si ferma al prossimo passo"
-    s.status == "waiting" -> "Aspetta te"
-    s.status == "busy" -> s.activity.ifEmpty { "Al lavoro" }
-    else -> "Pronto"
+    s.stopping -> stringResource(R.string.status_stopping)
+    s.status == "waiting" -> stringResource(R.string.status_waiting)
+    s.status == "busy" -> s.activity.ifEmpty { stringResource(R.string.status_busy) }
+    else -> stringResource(R.string.status_ready)
 }
 
 // ---------- screens ----------
@@ -211,7 +213,7 @@ private fun HomeScreen(state: UiState, nav: NavHostController) {
     val alerts by AlertService.running.collectAsStateWithLifecycle()
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) AlertService.set(context, true)
-        else Toast.makeText(context, "Servono le notifiche", Toast.LENGTH_SHORT).show()
+        else Toast.makeText(context, Bridge.text(R.string.notifications_needed), Toast.LENGTH_SHORT).show()
     }
     LaunchedEffect(Unit) { // right after pairing, so that sessions show up without opening the app
         if (Bridge.justPaired) {
@@ -222,7 +224,7 @@ private fun HomeScreen(state: UiState, nav: NavHostController) {
     var confirmForget by remember { mutableStateOf(false) }
     Page(topKey = "${state.connected} ${state.requests.firstOrNull()?.id}") {
         item { ListHeader { Text(state.host.ifEmpty { "Sudo O'Clock" }) } }
-        if (!state.connected) item { Note(if (state.error.isEmpty()) "Mi collego al computer…" else "Computer non raggiungibile. Riprovo…", Amber) }
+        if (!state.connected) item { Note(stringResource(if (state.error.isEmpty()) R.string.connecting else R.string.unreachable_retrying), Amber) }
         items(state.requests.size, key = { "r" + state.requests[it].id }) { i ->
             val r = state.requests[i]
             Button(onClick = { nav.navigate("request/${r.id}") }, modifier = Modifier.fillMaxWidth(),
@@ -236,18 +238,18 @@ private fun HomeScreen(state: UiState, nav: NavHostController) {
                 Text(s.project, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        if (state.connected && state.sessions.isEmpty()) item { Note("Nessuna sessione aperta sul computer") }
+        if (state.connected && state.sessions.isEmpty()) item { Note(stringResource(R.string.no_session_open)) }
         if (state.connected) item {
-            Button(onClick = { nav.navigate("new") }, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_add) }) { Text("Nuova sessione") }
+            Button(onClick = { nav.navigate("new") }, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_add) }) { Text(stringResource(R.string.new_session)) }
         }
         item {
             SwitchButton(checked = alerts, modifier = Modifier.fillMaxWidth(), onCheckedChange = { on ->
                 if (on && Build.VERSION.SDK_INT >= 33) ask.launch(Manifest.permission.POST_NOTIFICATIONS) else AlertService.set(context, on)
-            }, secondaryLabel = { Text("Anche ad app chiusa") }) { Text("Avvisi") }
+            }, secondaryLabel = { Text(stringResource(R.string.alerts_note)) }) { Text(stringResource(R.string.alerts)) }
         }
         item {
             CompactButton(onClick = { if (confirmForget) Bridge.forget() else confirmForget = true },
-                colors = ButtonDefaults.childButtonColors()) { Text(if (confirmForget) "Tocca per confermare" else "Scollega dal computer") }
+                colors = ButtonDefaults.childButtonColors()) { Text(stringResource(if (confirmForget) R.string.unlink_confirm else R.string.unlink)) }
         }
     }
 }
@@ -263,8 +265,8 @@ private fun SessionScreen(state: UiState, id: String, nav: NavHostController) {
     LaunchedEffect(id) { NotificationManagerCompat.from(context).cancel("done-$id", 0) } // being read right now
     Page {
         if (s == null) {
-            item { ListHeader { Text("Sessione chiusa") } }
-            item { Note(if (state.connected) "Non è più aperta sul computer" else "Mi collego al computer…") }
+            item { ListHeader { Text(stringResource(R.string.session_closed)) } }
+            item { Note(stringResource(if (state.connected) R.string.session_closed_note else R.string.connecting)) }
             return@Page
         }
         item { ListHeader { Text(s.project, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
@@ -282,12 +284,12 @@ private fun SessionScreen(state: UiState, id: String, nav: NavHostController) {
         if (s.last.isNotEmpty() && s.status == "idle") item {
             Text(s.last, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp))
         }
-        if (s.queued > 0) item { Note("Messaggio in coda: parte appena la sessione risponde", Amber) }
+        if (s.queued > 0) item { Note(stringResource(R.string.queued), Amber) }
         if (s.status == "idle") item { // only once Claude has finished or was stopped
-            Button(onClick = { dictate(s.project) }, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_mic) }) { Text("Scrivi a Claude") }
+            Button(onClick = { dictate(s.project) }, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_mic) }) { Text(stringResource(R.string.write_to_claude)) }
         }
         if (s.status != "idle" && !s.stopping) item {
-            FilledTonalButton(onClick = { send(null) { Bridge.stop(id) } }, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_stop) }) { Text("Ferma") }
+            FilledTonalButton(onClick = { send(null) { Bridge.stop(id) } }, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_stop) }) { Text(stringResource(R.string.stop)) }
         }
     }
 }
@@ -307,7 +309,7 @@ private fun RequestScreen(state: UiState, id: String, nav: NavHostController) {
     val explain = rememberDictation { finish(false, false, it, emptyMap()) }
     // Answered here, on the computer or on a notification: nothing left to show.
     LaunchedEffect(r == null && state.connected) { if (r == null && state.connected) nav.popBackStack() }
-    if (r == null) { Page { item { Note("Mi collego al computer…") } }; return }
+    if (r == null) { Page { item { Note(stringResource(R.string.connecting)) } }; return }
     if (r.questions.isNotEmpty()) { QuestionPage(r) { finish(true, false, "", it) }; return }
     confirming?.let { always ->
         ConfirmPage(r, always, !sending, onYes = { finish(true, always, "", emptyMap()) }, onBack = { confirming = null })
@@ -322,17 +324,17 @@ private fun RequestScreen(state: UiState, id: String, nav: NavHostController) {
                 modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(14.dp)).padding(12.dp))
         }
         item {
-            Button(onClick = { if (r.risky) confirming = false else finish(true, false, "", emptyMap()) }, enabled = !sending, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_check) }) { Text("Consenti") }
+            Button(onClick = { if (r.risky) confirming = false else finish(true, false, "", emptyMap()) }, enabled = !sending, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_check) }) { Text(stringResource(R.string.allow)) }
         }
         item {
-            FilledTonalButton(onClick = { finish(false, false, "", emptyMap()) }, enabled = !sending, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_close) }) { Text("Nega") }
+            FilledTonalButton(onClick = { finish(false, false, "", emptyMap()) }, enabled = !sending, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_close) }) { Text(stringResource(R.string.deny)) }
         }
         item {
-            FilledTonalButton(onClick = { explain("Cosa deve fare invece?") }, enabled = !sending, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_mic) }) { Text("Nega e spiega") }
+            FilledTonalButton(onClick = { explain(Bridge.text(R.string.explain_hint)) }, enabled = !sending, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_mic) }) { Text(stringResource(R.string.deny_explain)) }
         }
         if (r.always.isNotEmpty()) item {
             FilledTonalButton(onClick = { confirming = true }, enabled = !sending, modifier = Modifier.fillMaxWidth(),
-                secondaryLabel = { Text(r.always, maxLines = 4, overflow = TextOverflow.Ellipsis) }) { Text("Consenti sempre") }
+                secondaryLabel = { Text(r.always, maxLines = 4, overflow = TextOverflow.Ellipsis) }) { Text(stringResource(R.string.always_allow)) }
         }
     }
 }
@@ -342,14 +344,14 @@ private fun RequestScreen(state: UiState, id: String, nav: NavHostController) {
 private fun ConfirmPage(r: Request, always: Boolean, enabled: Boolean, onYes: () -> Unit, onBack: () -> Unit) {
     androidx.activity.compose.BackHandler(onBack = onBack)
     Page(topKey = "confirm") {
-        item { ListHeader { Text(if (always) "Consenti sempre?" else "Confermi?", color = Amber) } }
+        item { ListHeader { Text(stringResource(if (always) R.string.always_allow_title else R.string.confirm_title), color = Amber) } }
         item {
             Text(if (always) r.always else r.detail.ifEmpty { r.summary }, fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 16.sp,
                 modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(14.dp)).padding(12.dp))
         }
-        if (always) item { Note("Claude non te lo chiederà più") }
-        item { FilledTonalButton(onClick = onBack, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_close) }) { Text("Indietro") } }
-        item { Button(onClick = onYes, enabled = enabled, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_check) }) { Text("Sì, consenti") } }
+        if (always) item { Note(stringResource(R.string.always_allow_note)) }
+        item { FilledTonalButton(onClick = onBack, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_close) }) { Text(stringResource(R.string.back)) } }
+        item { Button(onClick = onYes, enabled = enabled, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_check) }) { Text(stringResource(R.string.confirm_yes)) } }
     }
 }
 
@@ -365,7 +367,7 @@ private fun QuestionPage(r: Request, onDone: (Map<String, String>) -> Unit) {
     }
     val other = rememberDictation(choose)
     Page {
-        item { ListHeader { Text(if (r.questions.size > 1) "${index + 1} di ${r.questions.size}" else r.project) } }
+        item { ListHeader { Text(if (r.questions.size > 1) stringResource(R.string.question_of, index + 1, r.questions.size) else r.project) } }
         item { Text(q.question, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)) }
         items(q.options.size) { i ->
             val o = q.options[i]
@@ -377,10 +379,10 @@ private fun QuestionPage(r: Request, onDone: (Map<String, String>) -> Unit) {
         }
         if (q.multi) item {
             Button(onClick = { choose(q.options.map { it.label }.filter { picked[it] == true }.joinToString(", ")) },
-                enabled = picked.values.any { it }, modifier = Modifier.fillMaxWidth()) { Text("Conferma") }
+                enabled = picked.values.any { it }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.confirm)) }
         }
         item {
-            FilledTonalButton(onClick = { other("La tua risposta") }, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_mic) }) { Text("Altro…") }
+            FilledTonalButton(onClick = { other(Bridge.text(R.string.other_hint)) }, modifier = Modifier.fillMaxWidth(), icon = { Symbol(R.drawable.ic_mic) }) { Text(stringResource(R.string.other)) }
         }
     }
 }
@@ -392,26 +394,26 @@ private fun NewScreen(nav: NavHostController) {
     var starting by remember { mutableStateOf(false) }
     var project by remember { mutableStateOf<Project?>(null) }
     val projects by produceState<List<Project>?>(null) {
-        value = try { Bridge.projects() } catch (e: Exception) { error = e.message ?: "Errore di rete"; emptyList() }
+        value = try { Bridge.projects() } catch (e: Exception) { error = e.message ?: Bridge.text(R.string.network_error); emptyList() }
     }
     val dictate = rememberDictation { text ->
         val p = project ?: return@rememberDictation
         starting = true
-        send("Sessione avviata") {
+        send(Bridge.text(R.string.session_started)) {
             try { Bridge.newSession(p.path, text) } finally { starting = false }
             nav.popBackStack()
         }
     }
     Page {
-        item { ListHeader { Text("Scegli il progetto") } }
+        item { ListHeader { Text(stringResource(R.string.choose_project)) } }
         val list = projects
         when {
-            starting -> item { Note("Avvio la sessione…") }
+            starting -> item { Note(stringResource(R.string.starting)) }
             error.isNotEmpty() -> item { Note(error, Amber) }
-            list == null -> item { Note("Carico…") }
-            list.isEmpty() -> item { Note("Apri prima una cartella con Claude Code sul computer") }
+            list == null -> item { Note(stringResource(R.string.loading)) }
+            list.isEmpty() -> item { Note(stringResource(R.string.no_projects)) }
             else -> items(list.size) { i ->
-                FilledTonalButton(onClick = { project = list[i]; dictate("Cosa deve fare?") }, modifier = Modifier.fillMaxWidth()) {
+                FilledTonalButton(onClick = { project = list[i]; dictate(Bridge.text(R.string.new_hint)) }, modifier = Modifier.fillMaxWidth()) {
                     Text(list[i].name, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
@@ -439,43 +441,43 @@ private fun PairScreen(state: UiState) {
 
     val connect: suspend (Computer, String?) -> Unit = { c, code ->
         computer = c; message = ""; check = ""
-        busy = if (code == null) "Accetta la richiesta su ${c.name}" else "Collego…"
+        busy = if (code == null) Bridge.text(R.string.accept_on, c.name) else Bridge.text(R.string.pairing)
         try {
             Bridge.pair(c, code) { check = it }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (e is BridgeError && e.code == 501) entering = "code" // no screen to ask on, or a code is already shown
-            message = if (e is BridgeError) e.message!! else "${c.name} non raggiungibile"
+            message = if (e is BridgeError) e.message!! else Bridge.text(R.string.host_unreachable, c.name)
         } finally { busy = ""; check = "" }
     }
     val search: suspend () -> Unit = {
-        busy = "Cerco il computer…"; message = ""
+        busy = Bridge.text(R.string.searching); message = ""
         found = try { Bridge.discover() } finally { busy = "" }
         when (found.size) {
-            0 -> message = "Nessun computer trovato. Aprici Claude Code e controlla che sia sulla stessa Wi-Fi."
+            0 -> message = Bridge.text(R.string.none_found)
             1 -> connect(found[0], null)
         }
     }
     LaunchedEffect(Unit) { if (state.fresh) search() }
 
     when (entering) {
-        "address" -> Keypad("Indirizzo del computer", dot = true, max = 15) { text ->
+        "address" -> Keypad(stringResource(R.string.address_title), dot = true, max = 15) { text ->
             entering = ""
             if (Regex("""\d{1,3}(\.\d{1,3}){3}""").matches(text)) scope.launch { connect(Computer(text, text, DEFAULT_PORT), null) }
-            else message = "Indirizzo non valido"
+            else message = Bridge.text(R.string.address_invalid)
         }
-        "code" -> Keypad("Codice sul computer", dot = false, max = 6) { code ->
+        "code" -> Keypad(stringResource(R.string.code_title), dot = false, max = 6) { code ->
             entering = ""
             computer?.let { scope.launch { connect(it, code) } }
         }
         else -> Page(topKey = busy) {
-            item { ListHeader { Text("Collega il computer") } }
+            item { ListHeader { Text(stringResource(R.string.connect_title)) } }
             if (busy.isNotEmpty()) {
                 item { Note(busy) }
                 if (check.isNotEmpty()) {
                     item { Text(check, style = MaterialTheme.typography.displayMedium, color = Clay) }
-                    item { Note("Deve essere lo stesso numero") }
+                    item { Note(stringResource(R.string.same_number)) }
                 }
                 return@Page
             }
@@ -483,8 +485,8 @@ private fun PairScreen(state: UiState) {
             if (found.size > 1) items(found.size) { i ->
                 Button(onClick = { scope.launch { connect(found[i], null) } }, modifier = Modifier.fillMaxWidth()) { Text(found[i].name) }
             }
-            item { FilledTonalButton(onClick = { scope.launch { search() } }, modifier = Modifier.fillMaxWidth()) { Text("Cerca") } }
-            item { FilledTonalButton(onClick = { entering = "address" }, modifier = Modifier.fillMaxWidth()) { Text("Scrivi l’indirizzo") } }
+            item { FilledTonalButton(onClick = { scope.launch { search() } }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.search)) } }
+            item { FilledTonalButton(onClick = { entering = "address" }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.enter_address)) } }
         }
     }
 }

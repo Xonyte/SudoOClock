@@ -10,8 +10,8 @@ android {
         applicationId = "local.sudoclock"
         minSdk = 30 // Wear OS 3
         targetSdk = 37 // required by Wear Widgets
-        versionCode = 8
-        versionName = "1.7"
+        versionCode = 9
+        versionName = "1.8"
     }
     // To sign alike on several computers: copy ~/.android/debug.keystore from one of them to watch/ on the others.
     signingConfigs.getByName("debug") {
